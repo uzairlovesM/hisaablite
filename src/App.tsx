@@ -7,9 +7,11 @@ import {
   Bot,
   CheckCircle2,
   ClipboardCopy,
+  Cloud,
   Download,
   FileSpreadsheet,
   LayoutDashboard,
+  LogOut,
   MessageCircle,
   Minus,
   Moon,
@@ -17,7 +19,6 @@ import {
   Plus,
   Printer,
   Receipt,
-  RefreshCw,
   Search,
   Settings,
   ShoppingCart,
@@ -41,7 +42,7 @@ import {
   YAxis,
 } from 'recharts';
 import AiAdvisorPanel from './components/AiAdvisorPanel.tsx';
-import { createSeedState } from './data/seed.ts';
+import AuthScreen, { type AuthUser } from './components/AuthScreen.tsx';
 import type {
   ActiveTab,
   AppState,
@@ -69,29 +70,38 @@ import {
 } from './utils/analytics.ts';
 import { DICT } from './utils/i18n.ts';
 
-const STORAGE_KEY = 'hisaablite_pro_v2_state';
+const TOKEN_KEY = 'hisaablite_auth_token';
 const WORKER_URL_KEY = 'hisaablite_ai_worker_url';
 const DEFAULT_WORKER_URL = 'https://hisaablite-ai-worker.waheed786dar.workers.dev';
 
-function loadInitialState(): AppState {
-  try {
-    const raw = localStorage.getItem(STORAGE_KEY);
-    if (raw) {
-      const parsed = JSON.parse(raw) as AppState;
-      if (parsed && Array.isArray(parsed.products) && Array.isArray(parsed.transactions)) {
-        return parsed;
-      }
-    }
-  } catch {
-    // Fallback to seed data
-  }
-  const seed = createSeedState();
-  localStorage.setItem(STORAGE_KEY, JSON.stringify(seed));
-  return seed;
+function emptyState(): AppState {
+  return {
+    products: [],
+    customers: [],
+    transactions: [],
+    settings: {
+      shopName: 'My Shop',
+      ownerName: '',
+      city: 'Pindi Bhattian',
+      phone: '',
+      currency: 'PKR',
+      defaultTaxPct: 0,
+      lowStockDefault: 8,
+    },
+  };
 }
 
 export default function App() {
-  const [state, setState] = useState<AppState>(loadInitialState);
+  const [workerUrl, setWorkerUrl] = useState<string>(
+    () => localStorage.getItem(WORKER_URL_KEY) || DEFAULT_WORKER_URL
+  );
+  const [authToken, setAuthToken] = useState<string>(() => localStorage.getItem(TOKEN_KEY) || '');
+  const [authUser, setAuthUser] = useState<AuthUser | null>(null);
+  const [booting, setBooting] = useState<boolean>(() => Boolean(localStorage.getItem(TOKEN_KEY)));
+  const [syncStatus, setSyncStatus] = useState<'synced' | 'syncing' | 'offline'>('synced');
+  const hydratedRef = useRef(false);
+
+  const [state, setState] = useState<AppState>(emptyState);
   const [tab, setTab] = useState<ActiveTab>('dashboard');
   const [lang, setLang] = useState<Language>('en');
   const [theme, setTheme] = useState<Theme>('light');
@@ -99,9 +109,6 @@ export default function App() {
   const [cmdOpen, setCmdOpen] = useState(false);
   const [cmdQuery, setCmdQuery] = useState('');
   const [aiOpen, setAiOpen] = useState(false);
-  const [workerUrl, setWorkerUrl] = useState<string>(
-    () => localStorage.getItem(WORKER_URL_KEY) || DEFAULT_WORKER_URL
-  );
 
   // POS State
   const [cart, setCart] = useState<CartItem[]>([]);
@@ -152,10 +159,7 @@ export default function App() {
 
   const t = DICT[lang];
   const cur = state.settings.currency || 'PKR';
-
-  useEffect(() => {
-    localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
-  }, [state]);
+  const cleanBase = workerUrl.replace(/\/$/, '');
 
   useEffect(() => {
     localStorage.setItem(WORKER_URL_KEY, workerUrl);
@@ -164,6 +168,68 @@ export default function App() {
   useEffect(() => {
     document.documentElement.classList.toggle('dark', theme === 'dark');
   }, [theme]);
+
+  // Restore session & load real shop state from Cloudflare D1
+  useEffect(() => {
+    if (!authToken) {
+      setBooting(false);
+      return;
+    }
+    let cancelled = false;
+    (async () => {
+      try {
+        const meRes = await fetch(`${cleanBase}/auth/me`, {
+          headers: { Authorization: `Bearer ${authToken}` },
+        });
+        if (!meRes.ok) throw new Error('Session expired');
+        const meData = (await meRes.json()) as { user: AuthUser };
+
+        const stRes = await fetch(`${cleanBase}/data/state`, {
+          headers: { Authorization: `Bearer ${authToken}` },
+        });
+        const stData = (await stRes.json()) as { state?: AppState };
+        if (!cancelled) {
+          setAuthUser(meData.user);
+          if (stData.state) setState(stData.state);
+          hydratedRef.current = true;
+          setSyncStatus('synced');
+        }
+      } catch {
+        if (!cancelled) {
+          localStorage.removeItem(TOKEN_KEY);
+          setAuthToken('');
+          setAuthUser(null);
+        }
+      } finally {
+        if (!cancelled) setBooting(false);
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [authToken, cleanBase]);
+
+  // Auto-sync real shop changes to Cloudflare D1
+  useEffect(() => {
+    if (!authToken || !authUser || !hydratedRef.current) return;
+    const timer = setTimeout(async () => {
+      setSyncStatus('syncing');
+      try {
+        const res = await fetch(`${cleanBase}/data/state`, {
+          method: 'PUT',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${authToken}`,
+          },
+          body: JSON.stringify(state),
+        });
+        setSyncStatus(res.ok ? 'synced' : 'offline');
+      } catch {
+        setSyncStatus('offline');
+      }
+    }, 600);
+    return () => clearTimeout(timer);
+  }, [state, authToken, authUser, cleanBase]);
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -184,6 +250,22 @@ export default function App() {
   function notify(msg: string) {
     setToast(msg);
     setTimeout(() => setToast(null), 2400);
+  }
+
+  async function handleLogout() {
+    try {
+      await fetch(`${cleanBase}/auth/logout`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${authToken}` },
+      });
+    } catch {
+      // Ignore network errors on logout
+    }
+    localStorage.removeItem(TOKEN_KEY);
+    hydratedRef.current = false;
+    setAuthToken('');
+    setAuthUser(null);
+    setState(emptyState());
   }
 
   // Computed analytics
@@ -363,7 +445,7 @@ export default function App() {
     });
     setCart([]);
     setPosDiscount(0);
-    notify(`Bill ${txId} saved!`);
+    notify(`Bill ${txId} saved to cloud!`);
   }
 
   function handleRepaySubmit(e: React.FormEvent) {
@@ -402,7 +484,7 @@ export default function App() {
     setState((prev) => ({ ...prev, customers: [cust, ...prev.customers] }));
     setNewCustomer({ name: '', phone: '', area: '', creditLimit: '5000', note: '' });
     setShowAddCustomer(false);
-    notify('Customer added!');
+    notify('Customer saved!');
   }
 
   function handleAddProduct(e: React.FormEvent) {
@@ -422,7 +504,7 @@ export default function App() {
     setState((prev) => ({ ...prev, products: [prod, ...prev.products] }));
     setNewProduct({ sku: '', name: '', category: 'Grains', costPrice: '', sellPrice: '', qty: '', minAlert: '8', unit: 'pc' });
     setShowAddProduct(false);
-    notify('Product added!');
+    notify('Product saved!');
   }
 
   function adjustProductQty(id: string, delta: number) {
@@ -451,7 +533,7 @@ export default function App() {
     };
     setState((prev) => ({ ...prev, transactions: [tx, ...prev.transactions] }));
     setNewExp({ customerName: '', amount: '', category: 'restock', date: todayISO(), note: '' });
-    notify('Expense logged!');
+    notify('Expense saved!');
   }
 
   function handleDeleteTx(id: string) {
@@ -468,7 +550,7 @@ export default function App() {
         const parsed = JSON.parse(String(reader.result)) as AppState;
         if (parsed.products && parsed.transactions && parsed.customers) {
           setState(parsed);
-          notify('Backup restored successfully!');
+          notify('Backup restored & syncing!');
         } else {
           notify('Invalid backup file format.');
         }
@@ -478,6 +560,40 @@ export default function App() {
     };
     reader.readAsText(file);
     e.target.value = '';
+  }
+
+  if (booting) {
+    return (
+      <div className="min-h-screen bg-slate-950 text-white grid place-items-center text-sm font-semibold">
+        Loading your shop from cloud…
+      </div>
+    );
+  }
+
+  if (!authToken || !authUser) {
+    return (
+      <AuthScreen
+        workerUrl={workerUrl}
+        onAuthenticated={(token, user) => {
+          localStorage.setItem(TOKEN_KEY, token);
+          setAuthToken(token);
+          setAuthUser(user);
+          setState((s) => ({
+            ...s,
+            settings: {
+              ...s.settings,
+              shopName: user.shopName,
+              ownerName: user.ownerName,
+              city: user.city,
+              currency: user.currency,
+              defaultTaxPct: user.defaultTaxPct,
+              lowStockDefault: user.lowStockDefault,
+            },
+          }));
+          hydratedRef.current = false;
+        }}
+      />
+    );
   }
 
   const navItems: { id: ActiveTab; label: string; icon: React.ComponentType<{ className?: string }>; badge?: number }[] = [
@@ -490,7 +606,6 @@ export default function App() {
     { id: 'settings', label: t.navSettings, icon: Settings },
   ];
 
-  // Filtered lists
   const posProducts = state.products.filter(
     (p) =>
       (posCat === 'All' || p.category === posCat) &&
@@ -515,10 +630,9 @@ export default function App() {
         tx.note.toLowerCase().includes(expSearch.toLowerCase()))
   );
 
-  // Command palette matches
-  const cmdMatches = useMemo(() => {
+  const cmdMatches = (() => {
     const q = cmdQuery.toLowerCase();
-    const aiCmd = { label: 'Open AI Advisor (Text + Gemini 4 Live Voice)', sub: 'AI Assistant', action: () => setAiOpen(true) };
+    const aiCmd = { label: 'Open HisaabAI Advisor (Text + Voice)', sub: 'AI Assistant', action: () => setAiOpen(true) };
     const pages = navItems
       .filter((n) => n.label.toLowerCase().includes(q))
       .map((n) => ({ label: `Go to ${n.label}`, sub: 'Navigation', action: () => setTab(n.id) }));
@@ -531,7 +645,7 @@ export default function App() {
       .slice(0, 4)
       .map((p) => ({ label: p.name, sub: `${p.sku} · ${formatMoney(p.sellPrice, cur)}`, action: () => { setPosSearch(p.name); setTab('pos'); } }));
     return [aiCmd, ...pages, ...custs, ...prods].slice(0, 10);
-  }, [cmdQuery, state.customers, state.products, cur]);
+  })();
 
   return (
     <div className="min-h-screen flex bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100">
@@ -543,7 +657,7 @@ export default function App() {
           </div>
           <div className="min-w-0">
             <h1 className="font-extrabold text-base tracking-tight truncate">{t.appName}</h1>
-            <p className="text-[11px] text-emerald-400 font-medium truncate">{t.appTag}</p>
+            <p className="text-[11px] text-emerald-400 font-medium truncate">Real Cloud Shop OS</p>
           </div>
         </div>
         <nav className="flex-1 p-3 space-y-1 overflow-y-auto">
@@ -555,9 +669,7 @@ export default function App() {
                 key={item.id}
                 onClick={() => setTab(item.id)}
                 className={`w-full flex items-center justify-between px-3.5 py-2.5 rounded-xl text-sm font-semibold transition ${
-                  active
-                    ? 'bg-emerald-600 text-white shadow-sm'
-                    : 'text-slate-300 hover:bg-slate-800 hover:text-white'
+                  active ? 'bg-emerald-600 text-white shadow-sm' : 'text-slate-300 hover:bg-slate-800 hover:text-white'
                 }`}
               >
                 <span className="flex items-center gap-3">
@@ -565,11 +677,7 @@ export default function App() {
                   {item.label}
                 </span>
                 {item.badge ? (
-                  <span
-                    className={`text-[11px] px-2 py-0.5 rounded-full font-bold ${
-                      active ? 'bg-white/20 text-white' : 'bg-rose-500/20 text-rose-300'
-                    }`}
-                  >
+                  <span className={`text-[11px] px-2 py-0.5 rounded-full font-bold ${active ? 'bg-white/20 text-white' : 'bg-rose-500/20 text-rose-300'}`}>
                     {item.badge}
                   </span>
                 ) : null}
@@ -581,13 +689,15 @@ export default function App() {
             className="w-full mt-2 flex items-center gap-3 px-3.5 py-2.5 rounded-xl text-sm font-bold bg-gradient-to-r from-emerald-600 to-teal-600 text-white hover:opacity-95 shadow-sm"
           >
             <Bot className="w-4 h-4" />
-            AI Advisor (Voice + Text)
+            HisaabAI Advisor
           </button>
         </nav>
-        <div className="p-4 border-t border-slate-800 text-xs text-slate-400 space-y-1">
+        <div className="p-4 border-t border-slate-800 text-xs text-slate-400 space-y-1.5">
           <div className="font-semibold text-slate-200 truncate">{state.settings.shopName}</div>
-          <div>{state.settings.city} · 100% Local Data</div>
-          <div className="text-emerald-400 text-[11px] pt-1">● IFM + Gemini 4 Live Connected</div>
+          <div className="truncate">{authUser.email}</div>
+          <button onClick={handleLogout} className="mt-1 inline-flex items-center gap-1.5 text-rose-400 hover:text-rose-300 font-semibold">
+            <LogOut className="w-3.5 h-3.5" /> Sign Out
+          </button>
         </div>
       </aside>
 
@@ -609,12 +719,19 @@ export default function App() {
           </div>
 
           <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
+            <span className={`hidden md:inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-[11px] font-bold ${
+              syncStatus === 'synced' ? 'bg-emerald-100 text-emerald-700 dark:bg-emerald-950/60 dark:text-emerald-300' :
+              syncStatus === 'syncing' ? 'bg-amber-100 text-amber-700' : 'bg-rose-100 text-rose-700'
+            }`}>
+              <Cloud className="w-3 h-3" />
+              {syncStatus === 'synced' ? 'Synced' : syncStatus === 'syncing' ? 'Syncing…' : 'Offline'}
+            </span>
             <button
               onClick={() => setAiOpen(true)}
               className="inline-flex items-center gap-1.5 px-2.5 sm:px-3 py-1.5 rounded-lg bg-slate-900 dark:bg-emerald-600 text-white text-xs font-bold hover:opacity-90"
             >
               <Bot className="w-3.5 h-3.5" />
-              <span className="hidden sm:inline">AI Advisor</span>
+              <span className="hidden sm:inline">HisaabAI</span>
             </button>
             <button
               onClick={() => setLang((l) => (l === 'en' ? 'ur' : 'en'))}
@@ -630,14 +747,11 @@ export default function App() {
               {theme === 'light' ? <Moon className="w-4 h-4" /> : <Sun className="w-4 h-4" />}
             </button>
             <button
-              onClick={() => {
-                exportTransactionsCSV(state);
-                notify('CSV exported!');
-              }}
-              className="hidden sm:inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-emerald-600 text-white text-xs font-bold hover:bg-emerald-700"
+              onClick={handleLogout}
+              className="lg:hidden p-2 rounded-lg border border-slate-200 dark:border-slate-700 text-rose-500"
+              aria-label="Sign out"
             >
-              <FileSpreadsheet className="w-3.5 h-3.5" />
-              CSV
+              <LogOut className="w-4 h-4" />
             </button>
           </div>
         </header>
@@ -651,7 +765,7 @@ export default function App() {
                 <div>
                   <h2 className="text-xl lg:text-2xl font-extrabold tracking-tight">{state.settings.shopName}</h2>
                   <p className="text-xs sm:text-sm text-slate-500 dark:text-slate-400">
-                    Real-time offline financial snapshot · Synthetic demo dataset active (zero real customer records).
+                    {state.settings.city} · Live cloud-synced ledger · HisaabAI ready
                   </p>
                 </div>
                 <div className="flex gap-2">
@@ -659,7 +773,7 @@ export default function App() {
                     onClick={() => setAiOpen(true)}
                     className="inline-flex items-center gap-2 px-4 py-2 rounded-xl bg-slate-900 dark:bg-slate-800 text-white text-sm font-bold hover:opacity-90 shadow-sm"
                   >
-                    <Bot className="w-4 h-4 text-emerald-400" /> Ask AI Advisor
+                    <Bot className="w-4 h-4 text-emerald-400" /> Ask HisaabAI
                   </button>
                   <button
                     onClick={() => setTab('pos')}
@@ -669,6 +783,25 @@ export default function App() {
                   </button>
                 </div>
               </div>
+
+              {state.products.length === 0 && state.transactions.length === 0 && (
+                <div className="bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-200 dark:border-emerald-900 rounded-2xl p-6 text-center space-y-3">
+                  <h3 className="text-lg font-extrabold text-emerald-800 dark:text-emerald-300">
+                    Welcome to your real cloud shop, {authUser.ownerName}!
+                  </h3>
+                  <p className="text-xs sm:text-sm text-emerald-700/90 dark:text-emerald-200/80 max-w-lg mx-auto">
+                    Your account starts clean with zero fake data. Add your first product, customer, or expense — everything syncs privately to your cloud database.
+                  </p>
+                  <div className="flex flex-wrap justify-center gap-2 pt-1">
+                    <button onClick={() => { setShowAddProduct(true); setTab('inventory'); }} className="px-4 py-2 rounded-xl bg-emerald-600 text-white text-xs font-bold">
+                      + Add First Product
+                    </button>
+                    <button onClick={() => { setShowAddCustomer(true); setTab('udhaar'); }} className="px-4 py-2 rounded-xl bg-white dark:bg-slate-800 border border-emerald-300 dark:border-emerald-800 text-xs font-bold">
+                      + Add First Customer
+                    </button>
+                  </div>
+                </div>
+              )}
 
               {/* 6-Card Bento KPI Grid */}
               <div className="grid grid-cols-2 md:grid-cols-3 xl:grid-cols-6 gap-3">
@@ -682,10 +815,7 @@ export default function App() {
                 ].map((card) => {
                   const Icon = card.icon;
                   return (
-                    <div
-                      key={card.label}
-                      className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-4 shadow-sm"
-                    >
+                    <div key={card.label} className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-4 shadow-sm">
                       <div className="flex items-center justify-between text-[11px] font-bold uppercase tracking-wide text-slate-500 dark:text-slate-400">
                         <span className="truncate">{card.label}</span>
                         <Icon className="w-4 h-4 shrink-0 opacity-70" />
@@ -729,33 +859,39 @@ export default function App() {
 
                 <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-5 shadow-sm">
                   <h3 className="font-bold text-sm mb-3">{t.chartExpenseMix}</h3>
-                  <div className="h-48 w-full">
-                    <ResponsiveContainer width="100%" height="100%">
-                      <PieChart>
-                        <Pie data={expenseMix} dataKey="value" nameKey="label" innerRadius={48} outerRadius={78} paddingAngle={3}>
-                          {expenseMix.map((entry) => (
-                            <Cell key={entry.category} fill={entry.color} />
-                          ))}
-                        </Pie>
-                        <Tooltip />
-                      </PieChart>
-                    </ResponsiveContainer>
-                  </div>
-                  <div className="space-y-1.5 mt-2">
-                    {expenseMix.slice(0, 4).map((e) => (
-                      <div key={e.category} className="flex items-center justify-between text-xs">
-                        <span className="flex items-center gap-2">
-                          <span className="w-2.5 h-2.5 rounded-full" style={{ background: e.color }} />
-                          {e.label}
-                        </span>
-                        <span className="font-bold tabular-nums">{formatMoney(e.value, cur)}</span>
+                  {expenseMix.length === 0 ? (
+                    <p className="text-xs text-slate-500 py-16 text-center">No expenses recorded yet.</p>
+                  ) : (
+                    <>
+                      <div className="h-48 w-full">
+                        <ResponsiveContainer width="100%" height="100%">
+                          <PieChart>
+                            <Pie data={expenseMix} dataKey="value" nameKey="label" innerRadius={48} outerRadius={78} paddingAngle={3}>
+                              {expenseMix.map((entry) => (
+                                <Cell key={entry.category} fill={entry.color} />
+                              ))}
+                            </Pie>
+                            <Tooltip />
+                          </PieChart>
+                        </ResponsiveContainer>
                       </div>
-                    ))}
-                  </div>
+                      <div className="space-y-1.5 mt-2">
+                        {expenseMix.slice(0, 4).map((e) => (
+                          <div key={e.category} className="flex items-center justify-between text-xs">
+                            <span className="flex items-center gap-2">
+                              <span className="w-2.5 h-2.5 rounded-full" style={{ background: e.color }} />
+                              {e.label}
+                            </span>
+                            <span className="font-bold tabular-nums">{formatMoney(e.value, cur)}</span>
+                          </div>
+                        ))}
+                      </div>
+                    </>
+                  )}
                 </div>
               </div>
 
-              {/* Priority Debtors & Action Alerts */}
+              {/* Priority Debtors & Smart Alerts */}
               <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
                 <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-5 shadow-sm">
                   <div className="flex items-center justify-between mb-3">
@@ -789,6 +925,9 @@ export default function App() {
                         </div>
                       </div>
                     ))}
+                    {customerBalances.filter((c) => c.balance > 0).length === 0 && (
+                      <p className="text-xs text-slate-500 py-4 text-center">No pending credit balances.</p>
+                    )}
                   </div>
                 </div>
 
@@ -801,7 +940,7 @@ export default function App() {
                         <div>
                           <div className="font-bold text-rose-700 dark:text-rose-300">{kpis.overdueCount} overdue credit accounts</div>
                           <p className="text-rose-600/90 dark:text-rose-300/80 mt-0.5">
-                            Recovering {formatMoney(kpis.pendingUdhaar, cur)} unlocks liquidity for wholesale restock without borrowing.
+                            Recovering {formatMoney(kpis.pendingUdhaar, cur)} boosts shop cashflow immediately.
                           </p>
                         </div>
                       </div>
@@ -812,7 +951,7 @@ export default function App() {
                         <div>
                           <div className="font-bold text-amber-700 dark:text-amber-300">{kpis.lowStockCount} SKUs below reorder alert</div>
                           <p className="text-amber-600/90 dark:text-amber-300/80 mt-0.5">
-                            Open Inventory to generate a quick restock list before peak evening rush.
+                            Open Inventory to restock before peak hours.
                           </p>
                         </div>
                       </div>
@@ -820,9 +959,9 @@ export default function App() {
                     <div className="flex gap-3 p-3.5 rounded-xl bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-200 dark:border-emerald-900 text-xs">
                       <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0 mt-0.5" />
                       <div>
-                        <div className="font-bold text-emerald-700 dark:text-emerald-300">Offline Privacy + Edge AI Active</div>
+                        <div className="font-bold text-emerald-700 dark:text-emerald-300">Cloud Sync + HisaabAI Active</div>
                         <p className="text-emerald-600/90 dark:text-emerald-300/80 mt-0.5">
-                          IFM K2 Horizon (text) &amp; Gemini 4 Live (voice) run through your private Cloudflare Worker.
+                          Your records sync securely to the cloud, and HisaabAI supports real-time streaming chat and live voice.
                         </p>
                       </div>
                     </div>
@@ -837,61 +976,36 @@ export default function App() {
             <div className="grid grid-cols-1 xl:grid-cols-3 gap-4">
               <div className="xl:col-span-2 space-y-3">
                 <div className="flex flex-wrap gap-2">
-                  <input
-                    value={posSearch}
-                    onChange={(e) => setPosSearch(e.target.value)}
-                    placeholder="Search SKU or product name…"
-                    className="flex-1 min-w-[200px] px-3.5 py-2.5 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-sm"
-                  />
-                  <select
-                    value={posCat}
-                    onChange={(e) => setPosCat(e.target.value)}
-                    className="px-3 py-2.5 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-sm"
-                  >
-                    {categories.map((c) => (
-                      <option key={c}>{c}</option>
-                    ))}
+                  <input value={posSearch} onChange={(e) => setPosSearch(e.target.value)} placeholder="Search SKU or product name…" className="flex-1 min-w-[200px] px-3.5 py-2.5 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-sm" />
+                  <select value={posCat} onChange={(e) => setPosCat(e.target.value)} className="px-3 py-2.5 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-sm">
+                    {categories.map((c) => <option key={c}>{c}</option>)}
                   </select>
                 </div>
-
-                <div className="grid grid-cols-2 sm:grid-cols-3 gap-3">
-                  {posProducts.map((p) => {
-                    const low = p.qty <= p.minAlert;
-                    return (
-                      <button
-                        key={p.id}
-                        onClick={() => addToCart(p)}
-                        className="text-left bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 hover:border-emerald-500 rounded-2xl p-3.5 shadow-sm transition active:scale-[0.98]"
-                      >
+                {posProducts.length === 0 ? (
+                  <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-10 text-center text-sm text-slate-500">
+                    No products yet. Add your first item in <strong>Inventory</strong>.
+                  </div>
+                ) : (
+                  <div className="grid grid-cols-2 sm:grid-cols-3 gap-3">
+                    {posProducts.map((p) => (
+                      <button key={p.id} onClick={() => addToCart(p)} className="text-left bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 hover:border-emerald-500 rounded-2xl p-3.5 shadow-sm transition active:scale-[0.98]">
                         <div className="flex items-center justify-between text-[10px] font-bold text-slate-400">
                           <span>{p.sku}</span>
-                          <span className={low ? 'text-rose-500' : 'text-emerald-600'}>
-                            {p.qty} {p.unit}
-                          </span>
+                          <span className={p.qty <= p.minAlert ? 'text-rose-500' : 'text-emerald-600'}>{p.qty} {p.unit}</span>
                         </div>
                         <div className="font-bold text-sm mt-1 line-clamp-2 min-h-[2.5rem]">{p.name}</div>
-                        <div className="mt-2 font-extrabold text-emerald-700 dark:text-emerald-400 tabular-nums">
-                          {formatMoney(p.sellPrice, cur)}
-                        </div>
+                        <div className="mt-2 font-extrabold text-emerald-700 dark:text-emerald-400 tabular-nums">{formatMoney(p.sellPrice, cur)}</div>
                       </button>
-                    );
-                  })}
-                </div>
+                    ))}
+                  </div>
+                )}
               </div>
 
-              {/* Cart Panel */}
               <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-5 shadow-sm h-fit sticky top-20">
                 <div className="flex items-center justify-between mb-3">
-                  <h3 className="font-extrabold text-base flex items-center gap-2">
-                    <ShoppingCart className="w-4 h-4 text-emerald-600" /> {t.cartTitle}
-                  </h3>
-                  {cart.length > 0 && (
-                    <button onClick={() => setCart([])} className="text-xs text-rose-500 font-semibold">
-                      Clear
-                    </button>
-                  )}
+                  <h3 className="font-extrabold text-base flex items-center gap-2"><ShoppingCart className="w-4 h-4 text-emerald-600" /> {t.cartTitle}</h3>
+                  {cart.length > 0 && <button onClick={() => setCart([])} className="text-xs text-rose-500 font-semibold">Clear</button>}
                 </div>
-
                 {cart.length === 0 ? (
                   <p className="text-xs text-slate-500 py-8 text-center">{t.cartEmpty}</p>
                 ) : (
@@ -900,79 +1014,37 @@ export default function App() {
                       <div key={item.product.id} className="flex items-center justify-between gap-2 p-2.5 rounded-xl bg-slate-50 dark:bg-slate-800/70">
                         <div className="min-w-0">
                           <div className="text-xs font-bold truncate">{item.product.name}</div>
-                          <div className="text-[11px] text-slate-500">
-                            {formatMoney(item.product.sellPrice, cur)} × {item.qty}
-                          </div>
+                          <div className="text-[11px] text-slate-500">{formatMoney(item.product.sellPrice, cur)} × {item.qty}</div>
                         </div>
                         <div className="flex items-center gap-1 shrink-0">
-                          <button onClick={() => updateCartQty(item.product.id, -1)} className="w-6 h-6 rounded bg-slate-200 dark:bg-slate-700 grid place-items-center">
-                            <Minus className="w-3 h-3" />
-                          </button>
+                          <button onClick={() => updateCartQty(item.product.id, -1)} className="w-6 h-6 rounded bg-slate-200 dark:bg-slate-700 grid place-items-center"><Minus className="w-3 h-3" /></button>
                           <span className="w-6 text-center text-xs font-bold">{item.qty}</span>
-                          <button onClick={() => updateCartQty(item.product.id, 1)} className="w-6 h-6 rounded bg-emerald-600 text-white grid place-items-center">
-                            <Plus className="w-3 h-3" />
-                          </button>
+                          <button onClick={() => updateCartQty(item.product.id, 1)} className="w-6 h-6 rounded bg-emerald-600 text-white grid place-items-center"><Plus className="w-3 h-3" /></button>
                         </div>
                       </div>
                     ))}
                   </div>
                 )}
-
                 <div className="mt-4 pt-3 border-t border-slate-200 dark:border-slate-800 space-y-2 text-xs">
-                  <div className="flex justify-between">
-                    <span className="text-slate-500">{t.subtotal}</span>
-                    <span className="font-bold tabular-nums">{formatMoney(cartSubtotal, cur)}</span>
-                  </div>
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="text-slate-500">{t.discount} ({cur})</span>
-                    <input
-                      type="number"
-                      min={0}
-                      value={posDiscount}
-                      onChange={(e) => setPosDiscount(Math.max(0, Number(e.target.value) || 0))}
-                      className="w-24 px-2 py-1 text-right rounded-lg border border-slate-300 dark:border-slate-700 bg-transparent font-bold"
-                    />
-                  </div>
-                  <div className="flex justify-between">
-                    <span className="text-slate-500">{t.tax} ({state.settings.defaultTaxPct}%)</span>
-                    <span className="font-bold tabular-nums">{formatMoney(cartTax, cur)}</span>
-                  </div>
-                  <div className="flex justify-between text-base font-extrabold pt-2 border-t border-slate-200 dark:border-slate-800">
-                    <span>{t.total}</span>
-                    <span className="text-emerald-600 tabular-nums">{formatMoney(cartTotal, cur)}</span>
-                  </div>
+                  <div className="flex justify-between"><span className="text-slate-500">{t.subtotal}</span><span className="font-bold tabular-nums">{formatMoney(cartSubtotal, cur)}</span></div>
+                  <div className="flex items-center justify-between gap-2"><span className="text-slate-500">{t.discount} ({cur})</span><input type="number" min={0} value={posDiscount} onChange={(e) => setPosDiscount(Math.max(0, Number(e.target.value) || 0))} className="w-24 px-2 py-1 text-right rounded-lg border border-slate-300 dark:border-slate-700 bg-transparent font-bold" /></div>
+                  <div className="flex justify-between"><span className="text-slate-500">{t.tax} ({state.settings.defaultTaxPct}%)</span><span className="font-bold tabular-nums">{formatMoney(cartTax, cur)}</span></div>
+                  <div className="flex justify-between text-base font-extrabold pt-2 border-t border-slate-200 dark:border-slate-800"><span>{t.total}</span><span className="text-emerald-600 tabular-nums">{formatMoney(cartTotal, cur)}</span></div>
                 </div>
-
                 <div className="mt-4 space-y-2">
-                  <select
-                    value={posMethod}
-                    onChange={(e) => setPosMethod(e.target.value as 'cash' | 'udhaar' | 'easypaisa' | 'jazzcash')}
-                    className="w-full px-3 py-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs font-semibold"
-                  >
+                  <select value={posMethod} onChange={(e) => setPosMethod(e.target.value as 'cash' | 'udhaar' | 'easypaisa' | 'jazzcash')} className="w-full px-3 py-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs font-semibold">
                     <option value="cash">Cash Payment (Naqad)</option>
                     <option value="udhaar">Udhaar (Credit Ledger)</option>
                     <option value="easypaisa">EasyPaisa</option>
                     <option value="jazzcash">JazzCash</option>
                   </select>
                   {posMethod === 'udhaar' && (
-                    <select
-                      value={posCustomerId}
-                      onChange={(e) => setPosCustomerId(e.target.value)}
-                      className="w-full px-3 py-2 rounded-xl border border-amber-400 bg-amber-50 dark:bg-amber-950/30 text-xs font-semibold"
-                    >
+                    <select value={posCustomerId} onChange={(e) => setPosCustomerId(e.target.value)} className="w-full px-3 py-2 rounded-xl border border-amber-400 bg-amber-50 dark:bg-amber-950/30 text-xs font-semibold">
                       <option value="">-- Select Customer --</option>
-                      {state.customers.map((c) => (
-                        <option key={c.id} value={c.id}>
-                          {c.name}
-                        </option>
-                      ))}
+                      {state.customers.map((c) => <option key={c.id} value={c.id}>{c.name}</option>)}
                     </select>
                   )}
-                  <button
-                    disabled={cart.length === 0}
-                    onClick={handleCheckout}
-                    className="w-full py-2.5 rounded-xl bg-emerald-600 disabled:opacity-40 text-white font-bold text-sm hover:bg-emerald-700 flex items-center justify-center gap-2"
-                  >
+                  <button disabled={cart.length === 0} onClick={handleCheckout} className="w-full py-2.5 rounded-xl bg-emerald-600 disabled:opacity-40 text-white font-bold text-sm hover:bg-emerald-700 flex items-center justify-center gap-2">
                     <Receipt className="w-4 h-4" /> {t.addSale}
                   </button>
                 </div>
@@ -985,34 +1057,17 @@ export default function App() {
             <div className="space-y-4">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div className="flex flex-wrap gap-2 flex-1">
-                  <input
-                    value={udhaarSearch}
-                    onChange={(e) => setUdhaarSearch(e.target.value)}
-                    placeholder="Search customer…"
-                    className="flex-1 min-w-[180px] max-w-sm px-3.5 py-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-sm"
-                  />
+                  <input value={udhaarSearch} onChange={(e) => setUdhaarSearch(e.target.value)} placeholder="Search customer…" className="flex-1 min-w-[180px] max-w-sm px-3.5 py-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-sm" />
                   {(['all', '0-7', '8-30', '30+'] as const).map((b) => (
-                    <button
-                      key={b}
-                      onClick={() => setAgingFilter(b)}
-                      className={`px-3 py-1.5 rounded-xl text-xs font-bold border ${
-                        agingFilter === b
-                          ? 'bg-slate-900 text-white border-slate-900 dark:bg-emerald-600 dark:border-emerald-600'
-                          : 'bg-white dark:bg-slate-900 border-slate-200 dark:border-slate-700'
-                      }`}
-                    >
+                    <button key={b} onClick={() => setAgingFilter(b)} className={`px-3 py-1.5 rounded-xl text-xs font-bold border ${agingFilter === b ? 'bg-slate-900 text-white border-slate-900 dark:bg-emerald-600' : 'bg-white dark:bg-slate-900 border-slate-200 dark:border-slate-700'}`}>
                       {b === 'all' ? 'All Aging' : `${b}d`}
                     </button>
                   ))}
                 </div>
-                <button
-                  onClick={() => setShowAddCustomer((v) => !v)}
-                  className="px-4 py-2 rounded-xl bg-emerald-600 text-white text-xs font-bold hover:bg-emerald-700 flex items-center gap-1.5"
-                >
+                <button onClick={() => setShowAddCustomer((v) => !v)} className="px-4 py-2 rounded-xl bg-emerald-600 text-white text-xs font-bold hover:bg-emerald-700 flex items-center gap-1.5">
                   <Plus className="w-4 h-4" /> Add Customer
                 </button>
               </div>
-
               {showAddCustomer && (
                 <form onSubmit={handleAddCustomer} className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-4 grid grid-cols-1 sm:grid-cols-4 gap-3">
                   <input required placeholder="Full Name" value={newCustomer.name} onChange={(e) => setNewCustomer({ ...newCustomer, name: e.target.value })} className="px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-transparent text-sm" />
@@ -1024,74 +1079,46 @@ export default function App() {
                   </div>
                 </form>
               )}
-
-              <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4">
-                {filteredCustomers.map((cb) => {
-                  const msg = buildWhatsAppMessage(state.settings.shopName, cb.customer.name, cb.balance, cur, lang);
-                  return (
-                    <div key={cb.customer.id} className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-5 shadow-sm flex flex-col justify-between gap-4">
-                      <div>
-                        <div className="flex items-start justify-between gap-2">
-                          <div>
-                            <h4 className="font-extrabold text-sm">{cb.customer.name}</h4>
-                            <p className="text-[11px] text-slate-500">{cb.customer.area} · Limit {formatMoney(cb.customer.creditLimit, cur)}</p>
+              {filteredCustomers.length === 0 ? (
+                <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-10 text-center text-sm text-slate-500">
+                  No customers yet. Click <strong>Add Customer</strong> to start tracking credit.
+                </div>
+              ) : (
+                <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4">
+                  {filteredCustomers.map((cb) => {
+                    const msg = buildWhatsAppMessage(state.settings.shopName, cb.customer.name, cb.balance, cur, lang);
+                    return (
+                      <div key={cb.customer.id} className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-5 shadow-sm flex flex-col justify-between gap-4">
+                        <div>
+                          <div className="flex items-start justify-between gap-2">
+                            <div>
+                              <h4 className="font-extrabold text-sm">{cb.customer.name}</h4>
+                              <p className="text-[11px] text-slate-500">{cb.customer.area} · Limit {formatMoney(cb.customer.creditLimit, cur)}</p>
+                            </div>
+                            <span className={`text-[10px] font-bold px-2 py-0.5 rounded-full ${cb.balance === 0 ? 'bg-emerald-100 text-emerald-700' : cb.overdueDays > 30 ? 'bg-rose-100 text-rose-700' : cb.overdueDays > 7 ? 'bg-amber-100 text-amber-700' : 'bg-blue-100 text-blue-700'}`}>
+                              {cb.balance === 0 ? 'Cleared' : `${cb.overdueDays}d (${cb.agingBucket})`}
+                            </span>
                           </div>
-                          <span className={`text-[10px] font-bold px-2 py-0.5 rounded-full ${
-                            cb.balance === 0 ? 'bg-emerald-100 text-emerald-700' : cb.overdueDays > 30 ? 'bg-rose-100 text-rose-700' : cb.overdueDays > 7 ? 'bg-amber-100 text-amber-700' : 'bg-blue-100 text-blue-700'
-                          }`}>
-                            {cb.balance === 0 ? 'Cleared' : `${cb.overdueDays}d (${cb.agingBucket})`}
-                          </span>
+                          <div className="mt-4 flex items-baseline justify-between">
+                            <span className="text-xs text-slate-500">Pending Balance</span>
+                            <span className="text-xl font-extrabold text-amber-600 dark:text-amber-400 tabular-nums">{formatMoney(cb.balance, cur)}</span>
+                          </div>
+                          <div className="mt-2 h-2 rounded-full bg-slate-100 dark:bg-slate-800 overflow-hidden">
+                            <div className={`h-full rounded-full ${cb.utilizationPct > 80 ? 'bg-rose-500' : cb.utilizationPct > 50 ? 'bg-amber-500' : 'bg-emerald-500'}`} style={{ width: `${cb.utilizationPct}%` }} />
+                          </div>
                         </div>
-
-                        <div className="mt-4 flex items-baseline justify-between">
-                          <span className="text-xs text-slate-500">Pending Balance</span>
-                          <span className="text-xl font-extrabold text-amber-600 dark:text-amber-400 tabular-nums">
-                            {formatMoney(cb.balance, cur)}
-                          </span>
-                        </div>
-                        <div className="mt-2 h-2 rounded-full bg-slate-100 dark:bg-slate-800 overflow-hidden">
-                          <div
-                            className={`h-full rounded-full ${cb.utilizationPct > 80 ? 'bg-rose-500' : cb.utilizationPct > 50 ? 'bg-amber-500' : 'bg-emerald-500'}`}
-                            style={{ width: `${cb.utilizationPct}%` }}
-                          />
-                        </div>
-                      </div>
-
-                      <div className="flex flex-wrap gap-2">
                         {cb.balance > 0 && (
-                          <>
-                            <button
-                              onClick={() => {
-                                setRepayModal({ customerId: cb.customer.id, name: cb.customer.name, max: cb.balance });
-                                setRepayAmount(String(cb.balance));
-                              }}
-                              className="flex-1 py-2 rounded-xl bg-emerald-600 text-white text-xs font-bold hover:bg-emerald-700"
-                            >
-                              {t.payReceived}
-                            </button>
-                            <button
-                              onClick={() => window.open(`https://wa.me/${cb.customer.phone.replace(/[^\d]/g, '')}?text=${encodeURIComponent(msg)}`, '_blank')}
-                              className="px-3 py-2 rounded-xl bg-green-600 text-white text-xs font-bold hover:bg-green-700 flex items-center gap-1"
-                            >
-                              <MessageCircle className="w-3.5 h-3.5" /> {t.waRemind}
-                            </button>
-                            <button
-                              onClick={() => {
-                                navigator.clipboard?.writeText(msg);
-                                notify('Reminder copied!');
-                              }}
-                              className="p-2 rounded-xl border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800"
-                              title={t.copyRemind}
-                            >
-                              <ClipboardCopy className="w-3.5 h-3.5" />
-                            </button>
-                          </>
+                          <div className="flex flex-wrap gap-2">
+                            <button onClick={() => { setRepayModal({ customerId: cb.customer.id, name: cb.customer.name, max: cb.balance }); setRepayAmount(String(cb.balance)); }} className="flex-1 py-2 rounded-xl bg-emerald-600 text-white text-xs font-bold hover:bg-emerald-700">{t.payReceived}</button>
+                            <button onClick={() => window.open(`https://wa.me/${cb.customer.phone.replace(/[^\d]/g, '')}?text=${encodeURIComponent(msg)}`, '_blank')} className="px-3 py-2 rounded-xl bg-green-600 text-white text-xs font-bold hover:bg-green-700 flex items-center gap-1"><MessageCircle className="w-3.5 h-3.5" /> {t.waRemind}</button>
+                            <button onClick={() => { navigator.clipboard?.writeText(msg); notify('Reminder copied!'); }} className="p-2 rounded-xl border border-slate-200 dark:border-slate-700"><ClipboardCopy className="w-3.5 h-3.5" /></button>
+                          </div>
                         )}
                       </div>
-                    </div>
-                  );
-                })}
-              </div>
+                    );
+                  })}
+                </div>
+              )}
             </div>
           )}
 
@@ -1100,28 +1127,15 @@ export default function App() {
             <div className="space-y-4">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div className="flex flex-wrap gap-2 flex-1">
-                  <input
-                    value={invSearch}
-                    onChange={(e) => setInvSearch(e.target.value)}
-                    placeholder="Search SKU or product…"
-                    className="flex-1 min-w-[180px] max-w-sm px-3.5 py-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-sm"
-                  />
-                  <select
-                    value={invCat}
-                    onChange={(e) => setInvCat(e.target.value)}
-                    className="px-3 py-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-sm"
-                  >
+                  <input value={invSearch} onChange={(e) => setInvSearch(e.target.value)} placeholder="Search SKU or product…" className="flex-1 min-w-[180px] max-w-sm px-3.5 py-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-sm" />
+                  <select value={invCat} onChange={(e) => setInvCat(e.target.value)} className="px-3 py-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-sm">
                     {categories.map((c) => <option key={c}>{c}</option>)}
                   </select>
                 </div>
-                <button
-                  onClick={() => setShowAddProduct((v) => !v)}
-                  className="px-4 py-2 rounded-xl bg-emerald-600 text-white text-xs font-bold hover:bg-emerald-700 flex items-center gap-1.5"
-                >
+                <button onClick={() => setShowAddProduct((v) => !v)} className="px-4 py-2 rounded-xl bg-emerald-600 text-white text-xs font-bold hover:bg-emerald-700 flex items-center gap-1.5">
                   <Plus className="w-4 h-4" /> Add Product
                 </button>
               </div>
-
               {showAddProduct && (
                 <form onSubmit={handleAddProduct} className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-4 grid grid-cols-2 sm:grid-cols-4 gap-3">
                   <input placeholder="SKU (auto)" value={newProduct.sku} onChange={(e) => setNewProduct({ ...newProduct, sku: e.target.value })} className="px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-transparent text-xs" />
@@ -1134,7 +1148,6 @@ export default function App() {
                   <button type="submit" className="rounded-lg bg-emerald-600 text-white font-bold text-xs py-2">Save Product</button>
                 </form>
               )}
-
               <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl overflow-hidden shadow-sm">
                 <div className="overflow-x-auto">
                   <table className="w-full text-sm text-left">
@@ -1155,28 +1168,19 @@ export default function App() {
                         const low = p.qty <= p.minAlert;
                         return (
                           <tr key={p.id} className="hover:bg-slate-50 dark:hover:bg-slate-800/40">
-                            <td className="px-4 py-3">
-                              <div className="font-bold">{p.name}</div>
-                              <div className="text-[11px] text-slate-500">{p.sku} · {p.category}</div>
-                            </td>
+                            <td className="px-4 py-3"><div className="font-bold">{p.name}</div><div className="text-[11px] text-slate-500">{p.sku} · {p.category}</div></td>
                             <td className="px-4 py-3 text-right tabular-nums">{formatMoney(p.costPrice, cur)}</td>
                             <td className="px-4 py-3 text-right font-bold tabular-nums">{formatMoney(p.sellPrice, cur)}</td>
                             <td className="px-4 py-3 text-right text-emerald-600 font-bold">{margin}%</td>
                             <td className="px-4 py-3 text-right font-extrabold tabular-nums">{p.qty} {p.unit}</td>
-                            <td className="px-4 py-3">
-                              <span className={`px-2 py-0.5 rounded-full text-[11px] font-bold ${low ? 'bg-rose-100 text-rose-700' : 'bg-emerald-100 text-emerald-700'}`}>
-                                {low ? t.lowStock : t.healthy}
-                              </span>
-                            </td>
-                            <td className="px-4 py-3">
-                              <div className="flex gap-1">
-                                <button onClick={() => adjustProductQty(p.id, -1)} className="px-2 py-1 rounded-lg bg-slate-100 dark:bg-slate-800 text-xs font-bold">-1</button>
-                                <button onClick={() => adjustProductQty(p.id, 5)} className="px-2.5 py-1 rounded-lg bg-emerald-600 text-white text-xs font-bold">+5</button>
-                              </div>
-                            </td>
+                            <td className="px-4 py-3"><span className={`px-2 py-0.5 rounded-full text-[11px] font-bold ${low ? 'bg-rose-100 text-rose-700' : 'bg-emerald-100 text-emerald-700'}`}>{low ? t.lowStock : t.healthy}</span></td>
+                            <td className="px-4 py-3"><div className="flex gap-1"><button onClick={() => adjustProductQty(p.id, -1)} className="px-2 py-1 rounded-lg bg-slate-100 dark:bg-slate-800 text-xs font-bold">-1</button><button onClick={() => adjustProductQty(p.id, 5)} className="px-2.5 py-1 rounded-lg bg-emerald-600 text-white text-xs font-bold">+5</button></div></td>
                           </tr>
                         );
                       })}
+                      {filteredProducts.length === 0 && (
+                        <tr><td colSpan={7} className="px-4 py-8 text-center text-slate-500 text-xs">No products found.</td></tr>
+                      )}
                     </tbody>
                   </table>
                 </div>
@@ -1191,15 +1195,10 @@ export default function App() {
                 <input required placeholder="Expense / Supplier Name" value={newExp.customerName} onChange={(e) => setNewExp({ ...newExp, customerName: e.target.value })} className="sm:col-span-2 px-3 py-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-transparent text-sm" />
                 <input required type="number" min={1} placeholder={`Amount (${cur})`} value={newExp.amount} onChange={(e) => setNewExp({ ...newExp, amount: e.target.value })} className="px-3 py-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-transparent text-sm" />
                 <select value={newExp.category} onChange={(e) => setNewExp({ ...newExp, category: e.target.value as ExpenseCategory })} className="px-3 py-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-sm">
-                  {(Object.keys(CATEGORY_LABELS) as ExpenseCategory[]).map((cat) => (
-                    <option key={cat} value={cat}>{CATEGORY_LABELS[cat]}</option>
-                  ))}
+                  {(Object.keys(CATEGORY_LABELS) as ExpenseCategory[]).map((cat) => <option key={cat} value={cat}>{CATEGORY_LABELS[cat]}</option>)}
                 </select>
-                <button type="submit" className="rounded-xl bg-rose-600 text-white font-bold text-sm py-2 hover:bg-rose-700">
-                  + Log Expense
-                </button>
+                <button type="submit" className="rounded-xl bg-rose-600 text-white font-bold text-sm py-2 hover:bg-rose-700">+ Log Expense</button>
               </form>
-
               <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl overflow-hidden shadow-sm">
                 <div className="p-4 border-b border-slate-200 dark:border-slate-800 flex flex-wrap gap-2">
                   <input value={expSearch} onChange={(e) => setExpSearch(e.target.value)} placeholder="Search all cashbook entries…" className="flex-1 min-w-[180px] px-3 py-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-transparent text-sm" />
@@ -1214,37 +1213,21 @@ export default function App() {
                 <div className="overflow-x-auto">
                   <table className="w-full text-sm text-left">
                     <thead className="bg-slate-50 dark:bg-slate-800/80 text-[11px] uppercase text-slate-500">
-                      <tr>
-                        <th className="px-4 py-3">Date</th>
-                        <th className="px-4 py-3">Type</th>
-                        <th className="px-4 py-3">Description</th>
-                        <th className="px-4 py-3 text-right">Amount</th>
-                        <th className="px-4 py-3 text-right">Del</th>
-                      </tr>
+                      <tr><th className="px-4 py-3">Date</th><th className="px-4 py-3">Type</th><th className="px-4 py-3">Description</th><th className="px-4 py-3 text-right">Amount</th><th className="px-4 py-3 text-right">Del</th></tr>
                     </thead>
                     <tbody className="divide-y divide-slate-200 dark:divide-slate-800">
                       {filteredLedger.map((tx) => (
                         <tr key={tx.id}>
                           <td className="px-4 py-2.5 text-xs text-slate-500">{tx.date}</td>
-                          <td className="px-4 py-2.5">
-                            <span className={`px-2 py-0.5 rounded-full text-[11px] font-bold uppercase ${
-                              tx.type === 'sale' ? 'bg-emerald-100 text-emerald-700' : tx.type === 'expense' ? 'bg-rose-100 text-rose-700' : tx.type === 'udhaar' ? 'bg-amber-100 text-amber-700' : 'bg-blue-100 text-blue-700'
-                            }`}>
-                              {tx.type}
-                            </span>
-                          </td>
-                          <td className="px-4 py-2.5">
-                            <div className="font-semibold">{tx.customerName}</div>
-                            {tx.note && <div className="text-[11px] text-slate-500">{tx.note}</div>}
-                          </td>
+                          <td className="px-4 py-2.5"><span className={`px-2 py-0.5 rounded-full text-[11px] font-bold uppercase ${tx.type === 'sale' ? 'bg-emerald-100 text-emerald-700' : tx.type === 'expense' ? 'bg-rose-100 text-rose-700' : tx.type === 'udhaar' ? 'bg-amber-100 text-amber-700' : 'bg-blue-100 text-blue-700'}`}>{tx.type}</span></td>
+                          <td className="px-4 py-2.5"><div className="font-semibold">{tx.customerName}</div>{tx.note && <div className="text-[11px] text-slate-500">{tx.note}</div>}</td>
                           <td className="px-4 py-2.5 text-right font-bold tabular-nums">{formatMoney(tx.amount, cur)}</td>
-                          <td className="px-4 py-2.5 text-right">
-                            <button onClick={() => handleDeleteTx(tx.id)} className="text-rose-500 hover:text-rose-700 p-1">
-                              <Trash2 className="w-4 h-4" />
-                            </button>
-                          </td>
+                          <td className="px-4 py-2.5 text-right"><button onClick={() => handleDeleteTx(tx.id)} className="text-rose-500 hover:text-rose-700 p-1"><Trash2 className="w-4 h-4" /></button></td>
                         </tr>
                       ))}
+                      {filteredLedger.length === 0 && (
+                        <tr><td colSpan={5} className="px-4 py-8 text-center text-slate-500 text-xs">No transactions logged yet.</td></tr>
+                      )}
                     </tbody>
                   </table>
                 </div>
@@ -1258,34 +1241,19 @@ export default function App() {
               <div className="flex flex-wrap items-center justify-between gap-2 no-print">
                 <div className="flex gap-2">
                   {(['7', '30', 'all'] as const).map((r) => (
-                    <button
-                      key={r}
-                      onClick={() => setReportRange(r)}
-                      className={`px-3.5 py-1.5 rounded-xl text-xs font-bold border ${
-                        reportRange === r ? 'bg-slate-900 text-white border-slate-900 dark:bg-emerald-600' : 'bg-white dark:bg-slate-900 border-slate-200 dark:border-slate-700'
-                      }`}
-                    >
+                    <button key={r} onClick={() => setReportRange(r)} className={`px-3.5 py-1.5 rounded-xl text-xs font-bold border ${reportRange === r ? 'bg-slate-900 text-white border-slate-900 dark:bg-emerald-600' : 'bg-white dark:bg-slate-900 border-slate-200 dark:border-slate-700'}`}>
                       {r === 'all' ? 'All Time' : `Last ${r} Days`}
                     </button>
                   ))}
                 </div>
                 <div className="flex flex-wrap gap-2">
-                  <button onClick={() => { exportTransactionsCSV(state); notify('CSV exported!'); }} className="px-3 py-1.5 rounded-xl bg-emerald-600 text-white text-xs font-bold flex items-center gap-1.5">
-                    <Download className="w-3.5 h-3.5" /> {t.exportCsv}
-                  </button>
-                  <button onClick={() => { exportFullBackupJSON(state); notify('JSON backup saved!'); }} className="px-3 py-1.5 rounded-xl bg-slate-800 text-white text-xs font-bold flex items-center gap-1.5">
-                    <Download className="w-3.5 h-3.5" /> {t.exportJson}
-                  </button>
-                  <button onClick={() => fileInputRef.current?.click()} className="px-3 py-1.5 rounded-xl border border-slate-300 dark:border-slate-700 text-xs font-bold flex items-center gap-1.5">
-                    <Upload className="w-3.5 h-3.5" /> {t.importJson}
-                  </button>
+                  <button onClick={() => { exportTransactionsCSV(state); notify('CSV exported!'); }} className="px-3 py-1.5 rounded-xl bg-emerald-600 text-white text-xs font-bold flex items-center gap-1.5"><FileSpreadsheet className="w-3.5 h-3.5" /> {t.exportCsv}</button>
+                  <button onClick={() => { exportFullBackupJSON(state); notify('JSON backup saved!'); }} className="px-3 py-1.5 rounded-xl bg-slate-800 text-white text-xs font-bold flex items-center gap-1.5"><Download className="w-3.5 h-3.5" /> {t.exportJson}</button>
+                  <button onClick={() => fileInputRef.current?.click()} className="px-3 py-1.5 rounded-xl border border-slate-300 dark:border-slate-700 text-xs font-bold flex items-center gap-1.5"><Upload className="w-3.5 h-3.5" /> {t.importJson}</button>
                   <input ref={fileInputRef} type="file" accept=".json" onChange={handleImportJSON} className="hidden" />
-                  <button onClick={() => window.print()} className="px-3 py-1.5 rounded-xl border border-slate-300 dark:border-slate-700 text-xs font-bold flex items-center gap-1.5">
-                    <Printer className="w-3.5 h-3.5" /> {t.printReport}
-                  </button>
+                  <button onClick={() => window.print()} className="px-3 py-1.5 rounded-xl border border-slate-300 dark:border-slate-700 text-xs font-bold flex items-center gap-1.5"><Printer className="w-3.5 h-3.5" /> {t.printReport}</button>
                 </div>
               </div>
-
               <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-6 shadow-sm">
                 <h3 className="text-lg font-extrabold mb-1">Profit &amp; Loss Statement</h3>
                 <p className="text-xs text-slate-500 mb-4">{state.settings.shopName} · {reportData.count} entries analyzed</p>
@@ -1307,53 +1275,18 @@ export default function App() {
           {/* 7. SETTINGS */}
           {tab === 'settings' && (
             <div className="max-w-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-6 shadow-sm space-y-4">
-              <h3 className="text-lg font-extrabold">Shop &amp; AI Worker Configuration</h3>
+              <h3 className="text-lg font-extrabold">Shop &amp; Cloud Configuration</h3>
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-sm">
-                <div>
-                  <label className="text-xs font-bold text-slate-500">Shop Name</label>
-                  <input value={state.settings.shopName} onChange={(e) => setState((s) => ({ ...s, settings: { ...s.settings, shopName: e.target.value } }))} className="w-full mt-1 px-3 py-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-transparent" />
-                </div>
-                <div>
-                  <label className="text-xs font-bold text-slate-500">Owner Name</label>
-                  <input value={state.settings.ownerName} onChange={(e) => setState((s) => ({ ...s, settings: { ...s.settings, ownerName: e.target.value } }))} className="w-full mt-1 px-3 py-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-transparent" />
-                </div>
-                <div>
-                  <label className="text-xs font-bold text-slate-500">City</label>
-                  <input value={state.settings.city} onChange={(e) => setState((s) => ({ ...s, settings: { ...s.settings, city: e.target.value } }))} className="w-full mt-1 px-3 py-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-transparent" />
-                </div>
-                <div>
-                  <label className="text-xs font-bold text-slate-500">Currency</label>
-                  <input value={state.settings.currency} onChange={(e) => setState((s) => ({ ...s, settings: { ...s.settings, currency: e.target.value.toUpperCase() } }))} className="w-full mt-1 px-3 py-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-transparent" />
-                </div>
-                <div>
-                  <label className="text-xs font-bold text-slate-500">Default Tax %</label>
-                  <input type="number" min={0} max={50} value={state.settings.defaultTaxPct} onChange={(e) => setState((s) => ({ ...s, settings: { ...s.settings, defaultTaxPct: Number(e.target.value) || 0 } }))} className="w-full mt-1 px-3 py-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-transparent" />
-                </div>
-                <div className="sm:col-span-2">
-                  <label className="text-xs font-bold text-slate-500">Cloudflare AI Worker URL (IFM + Gemini 4 Live)</label>
-                  <input value={workerUrl} onChange={(e) => setWorkerUrl(e.target.value)} className="w-full mt-1 px-3 py-2 rounded-xl border border-emerald-400 dark:border-emerald-700 bg-transparent text-xs font-mono" />
-                </div>
+                <div><label className="text-xs font-bold text-slate-500">Shop Name</label><input value={state.settings.shopName} onChange={(e) => setState((s) => ({ ...s, settings: { ...s.settings, shopName: e.target.value } }))} className="w-full mt-1 px-3 py-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-transparent" /></div>
+                <div><label className="text-xs font-bold text-slate-500">Owner Name</label><input value={state.settings.ownerName} onChange={(e) => setState((s) => ({ ...s, settings: { ...s.settings, ownerName: e.target.value } }))} className="w-full mt-1 px-3 py-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-transparent" /></div>
+                <div><label className="text-xs font-bold text-slate-500">City</label><input value={state.settings.city} onChange={(e) => setState((s) => ({ ...s, settings: { ...s.settings, city: e.target.value } }))} className="w-full mt-1 px-3 py-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-transparent" /></div>
+                <div><label className="text-xs font-bold text-slate-500">Currency</label><input value={state.settings.currency} onChange={(e) => setState((s) => ({ ...s, settings: { ...s.settings, currency: e.target.value.toUpperCase() } }))} className="w-full mt-1 px-3 py-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-transparent" /></div>
+                <div><label className="text-xs font-bold text-slate-500">Default Tax %</label><input type="number" min={0} max={50} value={state.settings.defaultTaxPct} onChange={(e) => setState((s) => ({ ...s, settings: { ...s.settings, defaultTaxPct: Number(e.target.value) || 0 } }))} className="w-full mt-1 px-3 py-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-transparent" /></div>
+                <div className="sm:col-span-2"><label className="text-xs font-bold text-slate-500">Cloud API Endpoint</label><input value={workerUrl} onChange={(e) => setWorkerUrl(e.target.value)} className="w-full mt-1 px-3 py-2 rounded-xl border border-emerald-400 dark:border-emerald-700 bg-transparent text-xs font-mono" /></div>
               </div>
               <div className="pt-4 border-t border-slate-200 dark:border-slate-800 flex flex-wrap gap-3">
-                <button
-                  onClick={() => {
-                    setState(createSeedState());
-                    notify('30-day demo data reloaded!');
-                  }}
-                  className="px-4 py-2 rounded-xl bg-emerald-600 text-white text-xs font-bold flex items-center gap-1.5"
-                >
-                  <RefreshCw className="w-3.5 h-3.5" /> {t.resetDemo}
-                </button>
-                <button
-                  onClick={() => {
-                    if (confirm('Clear ALL shop records permanently?')) {
-                      setState((s) => ({ ...s, products: [], customers: [], transactions: [] }));
-                      notify('All records cleared.');
-                    }
-                  }}
-                  className="px-4 py-2 rounded-xl bg-rose-600 text-white text-xs font-bold flex items-center gap-1.5"
-                >
-                  <Trash2 className="w-3.5 h-3.5" /> {t.wipeAll}
+                <button onClick={() => { if (confirm('Wipe all records from your cloud shop?')) { setState((s) => ({ ...s, products: [], customers: [], transactions: [] })); notify('Cloud records cleared.'); } }} className="px-4 py-2 rounded-xl bg-rose-600 text-white text-xs font-bold flex items-center gap-1.5">
+                  <Trash2 className="w-3.5 h-3.5" /> Wipe Cloud Records
                 </button>
               </div>
             </div>
@@ -1361,42 +1294,27 @@ export default function App() {
         </main>
       </div>
 
-      {/* Floating AI Advisor Launcher Button */}
-      <button
-        onClick={() => setAiOpen((v) => !v)}
-        className="no-print fixed bottom-20 lg:bottom-6 right-4 lg:right-6 z-40 w-13 h-13 p-3.5 rounded-full bg-gradient-to-br from-emerald-600 to-teal-700 text-white shadow-xl shadow-emerald-900/30 hover:scale-105 transition flex items-center gap-2"
-        aria-label="Open AI Advisor"
-      >
+      {/* Floating HisaabAI Button */}
+      <button onClick={() => setAiOpen((v) => !v)} className="no-print fixed bottom-20 lg:bottom-6 right-4 lg:right-6 z-40 p-3.5 rounded-full bg-gradient-to-br from-emerald-600 to-teal-700 text-white shadow-xl shadow-emerald-900/30 hover:scale-105 transition" aria-label="Open HisaabAI">
         <Bot className="w-6 h-6" />
       </button>
 
-      {/* AI Advisor Floating Modal / Drawer */}
+      {/* HisaabAI Drawer */}
       {aiOpen && (
         <div className="no-print fixed inset-0 z-50 bg-slate-950/50 backdrop-blur-xs flex items-end sm:items-center justify-center sm:justify-end p-2 sm:p-6" onClick={() => setAiOpen(false)}>
           <div className="w-full max-w-md" onClick={(e) => e.stopPropagation()}>
-            <AiAdvisorPanel
-              workerUrl={workerUrl}
-              shopContext={aiShopContext}
-              lang={lang}
-              onClose={() => setAiOpen(false)}
-            />
+            <AiAdvisorPanel workerUrl={workerUrl} shopContext={aiShopContext} lang={lang} onClose={() => setAiOpen(false)} />
           </div>
         </div>
       )}
 
-      {/* Mobile Bottom Navigation */}
+      {/* Mobile Bottom Nav */}
       <nav className="no-print lg:hidden fixed bottom-0 inset-x-0 bg-white dark:bg-slate-900 border-t border-slate-200 dark:border-slate-800 z-30 flex justify-around px-1 py-1.5">
         {navItems.slice(0, 6).map((item) => {
           const Icon = item.icon;
           const active = tab === item.id;
           return (
-            <button
-              key={item.id}
-              onClick={() => setTab(item.id)}
-              className={`flex flex-col items-center gap-0.5 px-2 py-1 rounded-xl text-[10px] font-bold ${
-                active ? 'text-emerald-600 dark:text-emerald-400' : 'text-slate-500'
-              }`}
-            >
+            <button key={item.id} onClick={() => setTab(item.id)} className={`flex flex-col items-center gap-0.5 px-2 py-1 rounded-xl text-[10px] font-bold ${active ? 'text-emerald-600 dark:text-emerald-400' : 'text-slate-500'}`}>
               <Icon className="w-4 h-4" />
               <span className="truncate max-w-[54px]">{item.label.split(' ')[0]}</span>
             </button>
@@ -1404,32 +1322,18 @@ export default function App() {
         })}
       </nav>
 
-      {/* Command Palette (Ctrl+K) */}
+      {/* Command Palette */}
       {cmdOpen && (
         <div className="fixed inset-0 z-50 bg-slate-950/60 backdrop-blur-sm flex items-start justify-center pt-20 p-4" onClick={() => setCmdOpen(false)}>
           <div className="w-full max-w-lg bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 shadow-2xl overflow-hidden" onClick={(e) => e.stopPropagation()}>
             <div className="flex items-center gap-2 px-4 py-3 border-b border-slate-200 dark:border-slate-800">
               <Search className="w-4 h-4 text-slate-400" />
-              <input
-                autoFocus
-                value={cmdQuery}
-                onChange={(e) => setCmdQuery(e.target.value)}
-                placeholder="Jump to page, customer, or SKU…"
-                className="flex-1 bg-transparent outline-none text-sm"
-              />
+              <input autoFocus value={cmdQuery} onChange={(e) => setCmdQuery(e.target.value)} placeholder="Jump to page, customer, or SKU…" className="flex-1 bg-transparent outline-none text-sm" />
               <button onClick={() => setCmdOpen(false)}><X className="w-4 h-4 text-slate-400" /></button>
             </div>
             <div className="max-h-72 overflow-y-auto p-2 space-y-1">
               {cmdMatches.map((m, idx) => (
-                <button
-                  key={`${m.label}-${idx}`}
-                  onClick={() => {
-                    m.action();
-                    setCmdOpen(false);
-                    setCmdQuery('');
-                  }}
-                  className="w-full text-left px-3 py-2.5 rounded-xl hover:bg-slate-100 dark:hover:bg-slate-800 flex items-center justify-between"
-                >
+                <button key={`${m.label}-${idx}`} onClick={() => { m.action(); setCmdOpen(false); setCmdQuery(''); }} className="w-full text-left px-3 py-2.5 rounded-xl hover:bg-slate-100 dark:hover:bg-slate-800 flex items-center justify-between">
                   <span className="text-sm font-semibold">{m.label}</span>
                   <span className="text-[11px] text-slate-400">{m.sub}</span>
                 </button>
@@ -1454,7 +1358,7 @@ export default function App() {
         </div>
       )}
 
-      {/* Printable Thermal Receipt Modal */}
+      {/* Printable Receipt Modal */}
       {activeReceipt && (
         <div className="fixed inset-0 z-50 bg-slate-950/60 flex items-center justify-center p-4" onClick={() => setActiveReceipt(null)}>
           <div onClick={(e) => e.stopPropagation()} className="w-full max-w-sm bg-white text-slate-900 rounded-2xl p-5 shadow-2xl space-y-3">
