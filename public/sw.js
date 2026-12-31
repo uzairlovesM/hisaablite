@@ -1,37 +1,53 @@
-const CACHE_NAME = 'hisaablite-pro-v2.1';
-const APP_SHELL = ['/', '/index.html', '/manifest.json'];
+const CACHE_VERSION = 'hisaablite-v4.0-network-first';
 
-self.addEventListener('install', (event) => {
-  event.waitUntil(
-    caches.open(CACHE_NAME).then((cache) => cache.addAll(APP_SHELL)).catch(() => {})
-  );
+self.addEventListener('install', () => {
   self.skipWaiting();
 });
 
 self.addEventListener('activate', (event) => {
   event.waitUntil(
     caches.keys().then((keys) =>
-      Promise.all(keys.filter((k) => k !== CACHE_NAME).map((k) => caches.delete(k)))
-    )
+      Promise.all(keys.filter((k) => k !== CACHE_VERSION).map((k) => caches.delete(k)))
+    ).then(() => self.clients.claim())
   );
-  self.clients.claim();
 });
 
 self.addEventListener('fetch', (event) => {
-  if (event.request.method !== 'GET') return;
-  if (event.request.url.includes('/api/')) return; // Always hit live serverless API when online
-  event.respondWith(
-    caches.match(event.request).then((cached) => {
-      const networkFetch = fetch(event.request)
-        .then((response) => {
-          if (response && response.status === 200) {
-            const copy = response.clone();
-            caches.open(CACHE_NAME).then((cache) => cache.put(event.request, copy));
+  const req = event.request;
+  if (req.method !== 'GET') return;
+  if (req.url.includes('/api/') || req.url.includes('workers.dev') || req.url.includes('/geo')) {
+    return;
+  }
+
+  // Always NETWORK-FIRST for HTML / navigation so new deploys show immediately!
+  if (req.mode === 'navigate' || (req.headers.get('accept') || '').includes('text/html')) {
+    event.respondWith(
+      fetch(req, { cache: 'no-store' })
+        .then((res) => {
+          if (res && res.status === 200) {
+            const copy = res.clone();
+            caches.open(CACHE_VERSION).then((c) => c.put(req, copy));
           }
-          return response;
+          return res;
         })
-        .catch(() => cached);
-      return cached || networkFetch;
-    })
-  );
+        .catch(() => caches.match(req))
+    );
+    return;
+  }
+
+  // Cache-first only for hashed immutable Vite assets (/assets/*)
+  if (req.url.includes('/assets/')) {
+    event.respondWith(
+      caches.match(req).then((cached) =>
+        cached ||
+        fetch(req).then((res) => {
+          if (res && res.status === 200) {
+            const copy = res.clone();
+            caches.open(CACHE_VERSION).then((c) => c.put(req, copy));
+          }
+          return res;
+        })
+      )
+    );
+  }
 });
