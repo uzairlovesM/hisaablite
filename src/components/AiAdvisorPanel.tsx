@@ -5,6 +5,7 @@ import type { Language } from '../types/index.ts';
 interface ChatMsg {
   role: 'user' | 'assistant';
   content: string;
+  reasoning_content?: string;
 }
 
 interface AiAdvisorPanelProps {
@@ -42,15 +43,18 @@ export default function AiAdvisorPanel({
       role: 'assistant',
       content:
         lang === 'ur'
-          ? 'Assalam-o-Alaikum! Main aapka HisaabLite AI Advisor hoon (IFM K2 Horizon). Apni sale, udhaar ya stock ke baare mein kuch bhi poochein!'
-          : 'Hello! I am your HisaabLite AI Advisor (powered by IFM K2 Horizon). Ask anything about your sales, pending udhaar, or restock plan.',
+          ? 'Assalam-o-Alaikum! Main HisaabAI hoon — aapka smart business advisor. Apni sale, udhaar ya stock ke baare mein kuch bhi poochein!'
+          : 'Hello! I am HisaabAI — your smart shop advisor. Ask anything about your sales, pending credit, or restock plan.',
+      reasoning_content: '',
     },
   ]);
   const [input, setInput] = useState('');
   const [loading, setLoading] = useState(false);
+  const [thinking, setThinking] = useState(false);
   const [sessionId] = useState(() => `hl-${Date.now()}`);
+  const endRef = useRef<HTMLDivElement>(null);
 
-  // Voice Live state (Gemini 4 Live via BidiGenerateContentConstrained)
+  // Voice Live state (HisaabAI Live Voice)
   const [voiceState, setVoiceState] = useState<'idle' | 'connecting' | 'live' | 'error'>('idle');
   const [voiceLog, setVoiceLog] = useState<string>('');
   const wsRef = useRef<WebSocket | null>(null);
@@ -60,6 +64,10 @@ export default function AiAdvisorPanel({
   const nextPlayTimeRef = useRef<number>(0);
 
   const cleanBase = workerUrl.replace(/\/$/, '');
+
+  useEffect(() => {
+    endRef.current?.scrollIntoView({ behavior: 'smooth' });
+  }, [messages, loading]);
 
   useEffect(() => {
     return () => stopVoice();
@@ -73,19 +81,24 @@ export default function AiAdvisorPanel({
       setMessages((m) => [
         ...m,
         { role: 'user', content: text },
-        {
-          role: 'assistant',
-          content: 'Set your Cloudflare Worker URL in Settings first (e.g. https://hisaablite-ai-worker.<subdomain>.workers.dev).',
-        },
+        { role: 'assistant', content: 'Backend URL is not configured in Settings.', reasoning_content: '' },
       ]);
       setInput('');
       return;
     }
 
-    const nextHistory: ChatMsg[] = [...messages, { role: 'user', content: text }];
-    setMessages(nextHistory);
+    const userMsg: ChatMsg = { role: 'user', content: text };
+    const historyToSend = [...messages, userMsg].map((m) =>
+      m.role === 'assistant'
+        ? { role: 'assistant', content: m.content, reasoning_content: m.reasoning_content ?? '' }
+        : { role: 'user', content: m.content }
+    );
+
+    setMessages((prev) => [...prev, userMsg, { role: 'assistant', content: '', reasoning_content: '' }]);
     setInput('');
     setLoading(true);
+    setThinking(true);
+
     try {
       const res = await fetch(`${cleanBase}/ai/chat`, {
         method: 'POST',
@@ -94,29 +107,85 @@ export default function AiAdvisorPanel({
           'X-Session-ID': sessionId,
         },
         body: JSON.stringify({
-          messages: nextHistory,
+          messages: historyToSend,
           shopContext,
           lang,
           sessionId,
+          stream: true,
         }),
       });
-      const data = (await res.json()) as { reply?: string; error?: string };
-      setMessages((m) => [
-        ...m,
-        {
-          role: 'assistant',
-          content: data.reply || data.error || 'No response received from IFM API.',
-        },
-      ]);
+
+      if (!res.ok || !res.body) {
+        const errData = (await res.json().catch(() => ({}))) as { error?: string };
+        throw new Error(errData.error || `HisaabAI error (${res.status})`);
+      }
+
+      const reader = res.body.getReader();
+      const decoder = new TextDecoder();
+      let buffer = '';
+      let streamedText = '';
+      let finalReasoning = '';
+
+      while (true) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+        const events = buffer.split('\n\n');
+        buffer = events.pop() || '';
+        for (const ev of events) {
+          const line = ev.trim();
+          if (!line.startsWith('data:')) continue;
+          const payload = JSON.parse(line.slice(5).trim()) as {
+            token?: string;
+            thinking?: boolean;
+            done?: boolean;
+            content?: string;
+            reasoning_content?: string;
+            error?: string;
+          };
+          if (payload.error) throw new Error(payload.error);
+          if (payload.thinking && !streamedText) setThinking(true);
+          if (payload.token) {
+            setThinking(false);
+            streamedText += payload.token;
+            const snapshot = streamedText;
+            setMessages((prev) => {
+              const copy = [...prev];
+              copy[copy.length - 1] = {
+                role: 'assistant',
+                content: snapshot,
+                reasoning_content: finalReasoning,
+              };
+              return copy;
+            });
+          }
+          if (payload.done) {
+            finalReasoning = typeof payload.reasoning_content === 'string' ? payload.reasoning_content : finalReasoning;
+            const finalContent = payload.content || streamedText || 'No response received.';
+            setMessages((prev) => {
+              const copy = [...prev];
+              copy[copy.length - 1] = {
+                role: 'assistant',
+                content: finalContent,
+                reasoning_content: finalReasoning,
+              };
+              return copy;
+            });
+          }
+        }
+      }
     } catch (err) {
-      setMessages((m) => [
-        ...m,
-        {
+      setMessages((prev) => {
+        const copy = [...prev];
+        copy[copy.length - 1] = {
           role: 'assistant',
-          content: `Worker error: ${err instanceof Error ? err.message : 'Network error'}`,
-        },
-      ]);
+          content: err instanceof Error ? err.message : 'Unable to reach HisaabAI right now.',
+          reasoning_content: '',
+        };
+        return copy;
+      });
     } finally {
+      setThinking(false);
       setLoading(false);
     }
   }
@@ -147,20 +216,20 @@ export default function AiAdvisorPanel({
   async function startVoice() {
     if (!cleanBase) {
       setVoiceState('error');
-      setVoiceLog('Set your Cloudflare Worker URL in Settings first.');
+      setVoiceLog('Configure your cloud backend URL in Settings first.');
       return;
     }
     setVoiceState('connecting');
-    setVoiceLog('Minting ephemeral Gemini 4 Live token via Cloudflare Worker…');
+    setVoiceLog('Starting secure HisaabAI Live Voice session…');
     try {
       const tokenRes = await fetch(`${cleanBase}/ai/live-token`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ lang, shopContext }),
       });
-      const tokenData = (await tokenRes.json()) as { wsUrl?: string; model?: string; error?: string };
+      const tokenData = (await tokenRes.json()) as { wsUrl?: string; error?: string };
       if (!tokenRes.ok || !tokenData.wsUrl) {
-        throw new Error(tokenData.error || 'Failed to get Gemini Live ephemeral token');
+        throw new Error(tokenData.error || 'Could not start voice session');
       }
 
       const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
@@ -170,16 +239,8 @@ export default function AiAdvisorPanel({
       wsRef.current = ws;
 
       ws.onopen = () => {
-        ws.send(
-          JSON.stringify({
-            setup: {
-              model: tokenData.model || 'models/gemini-4-live',
-              generationConfig: { responseModalities: ['AUDIO'] },
-            },
-          })
-        );
         setVoiceState('live');
-        setVoiceLog('Connected! Speak naturally about your shop (Urdu or English).');
+        setVoiceLog('Live! Speak naturally about your shop in Urdu or English.');
 
         const ctx = new AudioContext({ sampleRate: 16000 });
         audioCtxRef.current = ctx;
@@ -229,14 +290,12 @@ export default function AiAdvisorPanel({
 
       ws.onerror = () => {
         setVoiceState('error');
-        setVoiceLog('WebSocket connection error. Verify GEMINI_API_KEY in Cloudflare Worker.');
+        setVoiceLog('Voice stream error. Check microphone permission and retry.');
       };
-      ws.onclose = () => {
-        stopVoice();
-      };
+      ws.onclose = () => stopVoice();
     } catch (err) {
       setVoiceState('error');
-      setVoiceLog(err instanceof Error ? err.message : 'Microphone or token error.');
+      setVoiceLog(err instanceof Error ? err.message : 'Microphone or connection error.');
       stopVoice();
     }
   }
@@ -257,11 +316,11 @@ export default function AiAdvisorPanel({
       : ['How is my net cash margin?', 'Who should I remind first?', 'Summarize low-stock priority'];
 
   return (
-    <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl shadow-xl overflow-hidden flex flex-col h-[520px]">
+    <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl shadow-2xl overflow-hidden flex flex-col h-[540px]">
       <div className="px-4 py-3 bg-slate-900 text-white flex items-center justify-between">
         <div className="flex items-center gap-2">
           <Bot className="w-4 h-4 text-emerald-400" />
-          <span className="font-bold text-sm">AI Advisor (IFM + Gemini 4 Live)</span>
+          <span className="font-bold text-sm">HisaabAI Advisor</span>
         </div>
         <div className="flex items-center gap-1.5">
           <button
@@ -296,10 +355,14 @@ export default function AiAdvisorPanel({
                     : 'bg-slate-100 dark:bg-slate-800 text-slate-800 dark:text-slate-100'
                 }`}
               >
-                {m.content}
+                {m.content || (loading && idx === messages.length - 1 ? (
+                  <span className="text-slate-500 animate-pulse">
+                    {thinking ? 'HisaabAI is thinking…' : 'HisaabAI is typing…'}
+                  </span>
+                ) : '')}
               </div>
             ))}
-            {loading && <div className="text-xs text-slate-400 animate-pulse">IFM K2 Horizon thinking…</div>}
+            <div ref={endRef} />
           </div>
 
           <div className="px-3 pb-2 flex gap-1.5 overflow-x-auto">
@@ -319,10 +382,10 @@ export default function AiAdvisorPanel({
             <input
               value={input}
               onChange={(e) => setInput(e.target.value)}
-              placeholder={lang === 'ur' ? 'Apna sawal likhein…' : 'Ask about profit, udhaar, restock…'}
+              placeholder={lang === 'ur' ? 'HisaabAI se sawal poochein…' : 'Ask HisaabAI anything…'}
               className="flex-1 px-3 py-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-transparent text-xs"
             />
-            <button type="submit" disabled={loading} className="px-3 py-2 rounded-xl bg-emerald-600 text-white font-bold text-xs">
+            <button type="submit" disabled={loading} className="px-3 py-2 rounded-xl bg-emerald-600 disabled:opacity-50 text-white font-bold text-xs">
               <Send className="w-4 h-4" />
             </button>
           </form>
@@ -341,13 +404,13 @@ export default function AiAdvisorPanel({
           <div>
             <h4 className="font-extrabold text-sm">
               {voiceState === 'live'
-                ? 'Live — Gemini 4 Live Audio'
+                ? 'HisaabAI Live Voice'
                 : voiceState === 'connecting'
                 ? 'Connecting…'
-                : 'Real-Time Voice Shop Advisor'}
+                : 'HisaabAI Voice Advisor'}
             </h4>
             <p className="text-xs text-slate-500 mt-1 max-w-xs">
-              {voiceLog || 'Talk naturally in English or Urdu. Powered by Gemini 4 Live ephemeral WebSocket tokens.'}
+              {voiceLog || 'Speak naturally in English or Urdu for real-time advice on your shop.'}
             </p>
           </div>
           {voiceState === 'live' || voiceState === 'connecting' ? (
