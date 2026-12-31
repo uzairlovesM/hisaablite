@@ -1,0 +1,13 @@
+name = "hisaablite-ai-worker"
+main = "src/index.ts"
+compatibility_date = "2026-12-01"
+
+[vars]
+IFM_BASE_URL = "https://api.ifm.ai/v1"
+IFM_MODEL = "IFM/K2-Horizon-375B-A23B"
+GEMINI_LIVE_MODEL = "models/gemini-4-live"
+ALLOWED_ORIGIN = "*"
+
+# Add secrets in Cloudflare Dashboard -> Workers -> Settings -> Variables & Secrets:
+#   IFM_API_KEY      = "IFM-..."   (from IFM Platform)
+#   GEMINI_API_KEY   = "AIza..."   (from Google AI Studio)
