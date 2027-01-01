@@ -1,5 +1,32 @@
-import React, { useEffect, useState } from 'react';
-import { encryptBackup, decryptBackup, triggerFileDownload, downloadGzipJson } from '../utils/webCryptoBackup';
+import React, { useMemo, useState } from 'react';
+import { encryptBackup, decryptBackup, triggerFileDownload } from '../utils/webCryptoBackup.ts';
+
+interface ProductLike {
+  id: string;
+  sku: string;
+  name: string;
+  costPrice: number;
+  sellPrice: number;
+  qty: number;
+  minAlert: number;
+}
+
+interface TransactionLike {
+  id: string;
+  date: string;
+  type: string;
+  amount: number;
+  discount?: number;
+}
+
+interface ShopSnapshot {
+  products?: ProductLike[];
+  transactions?: TransactionLike[];
+  settings?: {
+    shopName?: string;
+    currency?: string;
+  };
+}
 
 interface ProModulesProps {
   apiBase: string;
@@ -9,178 +36,7 @@ interface ProModulesProps {
   onRestoreSnapshot?: (data: unknown) => void;
 }
 
-interface AuditLog {
-  id: string;
-  action: string;
-  entity: string;
-  detail: string;
-  created_at: string;
-}
-
-interface PurchaseOrder {
-  id: string;
-  supplier: string;
-  status: string;
-  currency: string;
-  total_amount: number;
-  created_at: string;
-}
-
-const FEATURE_CATEGORIES: Array<{ name: string; items: string[] }> = [
-  {
-    name: 'HisaabAI Autonomous Agents',
-    items: [
-      'Natural-Language Action Execution',
-      'HisaabAI Pulse Daily Feed',
-      'Ctrl+K Slash Command Palette',
-      'Role-Scoped Virtual Agents',
-      'Agent Approvals Inbox',
-      'AI Invoice & Vendor Sheet Parser',
-      'Automated Product Copywriter',
-      'Catalog Hygiene Bot',
-      'AI Dispute Summary Builder',
-      'Hands-Free Voice Briefing',
-      'Saved Team Prompts Library',
-      'Prompt-Injection Firewall',
-    ],
-  },
-  {
-    name: 'Next-Gen POS & Scanning',
-    items: [
-      'Native BarcodeDetector Camera POS',
-      'Web Worker Fallback Decoder',
-      'UPC-A ↔ EAN-13 Normalization',
-      '1.5s Duplicate-Scan Shield',
-      'Unknown Barcode Quick-Create',
-      'Market-Basket Cross-Sell Prompts',
-      'Split Payment & Partial Tender',
-      'Quick-Tender & Cash Rounding',
-      'Weighted Item & Tare Support',
-      'Hold / Park Cart Queue',
-      'Thermal & QR E-Receipt Mode',
-      'Express Self-Checkout Kiosk',
-    ],
-  },
-  {
-    name: 'Predictive Inventory & POs',
-    items: [
-      'Days-Until-Stockout Engine',
-      'Dynamic Reorder Point Tuning',
-      'One-Click Auto Draft POs',
-      'Dead-Stock & Overstock Detector',
-      'Batch, Lot & Expiry FEFO Tracking',
-      'PO-to-Invoice 3-Way Match',
-      'Vendor Unit-Cost Drift Tracker',
-      'Landed Cost Calculator',
-      'Supplier Lead-Time Score',
-      'Smart Vendor SKU Alias Map',
-      'Branch Stock Transfer Suggestions',
-      'Uncapped Inventory Audit Ledger',
-    ],
-  },
-  {
-    name: 'Dynamic Pricing & Margins',
-    items: [
-      'Margin Floor Guardian Alerts',
-      'Target-Revenue Price Rebalancer',
-      'Bundle & Tiered Slab Pricing',
-      'Member-Only & Weekend Flyers',
-      'Promo Conflict Blocker',
-      'Markdown Liquidation Optimizer',
-      'Flash Sale Oversell Guard',
-      'Printable Shelf Label Generator',
-      'Competitor Price Snapshot',
-      'Promo ROI Analyzer',
-      'Time-Window Auto Pricing',
-      'Price Elasticity Comparison',
-    ],
-  },
-  {
-    name: 'Global Finance & Tax',
-    items: [
-      'Daily Cash-Closing Reconciliation',
-      'Weekly Collections Forecast',
-      'Live Multi-Currency FX Converter',
-      'VAT / GST / Sales Tax Engine',
-      'Recurring Billing & MRR Tracker',
-      'Overdue Payment Escalation',
-      'Live P&L & Cashflow Statement',
-      'Expense Receipt Categorizer',
-      'Break-Even & Runway Calculator',
-      'Duty & HS-Code Export Invoices',
-      'Fiscal Period Lock',
-      '1-Click Accountant Pack Export',
-    ],
-  },
-  {
-    name: 'Customer 360 & Retention',
-    items: [
-      'RFM Auto-Segmentation',
-      '12-Month CLV Predictor',
-      'Churn-Risk Early Warning',
-      'Points, Tiers & Rewards Engine',
-      'Win-Back & Birthday Drafts',
-      'Omnichannel Customer Portal',
-      'Spend-Trend Verdict Badge',
-      'Category Affinity Tagging',
-      'Dynamic Credit Limit Guardrails',
-      'Store Credit & Gift Card Ledger',
-      'Opt-Out Consent Compliance',
-      'Referral Code Attribution',
-    ],
-  },
-  {
-    name: 'Loss Prevention & Security',
-    items: [
-      'WebAuthn / FIDO2 Passkey Login',
-      '7-Day Offline Lease Verification',
-      'Encrypted IndexedDB Vault',
-      'Void / Refund Anomaly Radar',
-      'Inventory Shrinkage Heatmap',
-      'Immutable Append-Only Audit Log',
-      'Edge Rate-Limit Protection',
-      'Strict CSRF & CSP Headers',
-      'Role-Based Access Control (RBAC)',
-      'Active Device Session Manager',
-      'Bulk-Edit Safety Preview',
-      'AES-GCM Zero-Knowledge Backups',
-    ],
-  },
-  {
-    name: 'Offline-First & Edge Scale',
-    items: [
-      'Reactive Local IndexedDB Store',
-      'Persistent Offline Mutation Outbox',
-      'Timestamp + Version Conflict Merge',
-      'In-Memory Map Product Lookup',
-      'BroadcastChannel Cross-Tab Sync',
-      'Cloudflare Scheduled Cron Tasks',
-      'Edge KV Config & Rate Cache',
-      'Zero-Egress R2 Media Vault',
-      'Web Worker WebP Compression',
-      'Native Gzip CompressionStream',
-      'Live Sync Status Badge',
-      'PWA App Badging API',
-    ],
-  },
-  {
-    name: 'Multi-Branch & Ops Power',
-    items: [
-      'Unified Multi-Branch Command Center',
-      'Central Catalog + Local Overrides',
-      'Minute-Level Flash-Sale Filters',
-      'Shift Handover & Float Sign-Off',
-      'Opening/Closing SOP Checklists',
-      'Keyboard-First POS Shortcuts',
-      'Custom KPI Dashboard Builder',
-      'Outgoing Webhook Automations',
-      'Expiring Read-Only Share Links',
-      'Bulk CSV Import Wizard',
-      'WCAG AA Accessibility Mode',
-      'Multi-Language RTL/LTR Switcher',
-    ],
-  },
-];
+type ToolTab = 'leaks' | 'closing' | 'restock' | 'runway';
 
 export const ProModules: React.FC<ProModulesProps> = ({
   apiBase,
@@ -189,361 +45,468 @@ export const ProModules: React.FC<ProModulesProps> = ({
   shopStateSnapshot = {},
   onRestoreSnapshot,
 }) => {
-  const [tab, setTab] = useState<'fx' | 'po' | 'audit' | 'breakeven' | 'backup' | 'catalog'>('fx');
+  const [tab, setTab] = useState<ToolTab>('leaks');
+  const [notice, setNotice] = useState('');
 
-  // FX Converter state
-  const [fxAmount, setFxAmount] = useState('100');
-  const [fxTarget, setFxTarget] = useState('EUR');
-  const [fxRates, setFxRates] = useState<Record<string, number>>({});
-  const [fxUpdated, setFxUpdated] = useState('');
+  // Tool 2: Daily Z-Report / Cash Closing
+  const [openingFloat, setOpeningFloat] = useState('0');
+  const [countedCash, setCountedCash] = useState('');
 
-  // Break-even state
-  const [fixedCosts, setFixedCosts] = useState('1500');
-  const [unitPrice, setUnitPrice] = useState('25');
-  const [unitCost, setUnitCost] = useState('14');
+  // Tool 3: Supplier Restock Message Builder
+  const [supplierName, setSupplierName] = useState('');
+  const [orderMultiplier, setOrderMultiplier] = useState(2);
 
-  // PO state
-  const [supplier, setSupplier] = useState('');
-  const [poItem, setPoItem] = useState('');
-  const [poQty, setPoQty] = useState('10');
-  const [poCost, setPoCost] = useState('12');
-  const [orders, setOrders] = useState<PurchaseOrder[]>([]);
+  // Tool 4: Cash Runway & Break-Even Planner
+  const [cashInBank, setCashInBank] = useState('5000');
+  const [monthlyFixed, setMonthlyFixed] = useState('1200');
+  const [targetMargin, setTargetMargin] = useState('30');
 
-  // Audit state
-  const [logs, setLogs] = useState<AuditLog[]>([]);
-
-  // Backup state
+  // Vault quick action
+  const [vaultOpen, setVaultOpen] = useState(false);
   const [passphrase, setPassphrase] = useState('');
-  const [statusMsg, setStatusMsg] = useState('');
 
-  // 108-feature directory filter
-  const [featureQuery, setFeatureQuery] = useState('');
+  const snapshot = (shopStateSnapshot || {}) as ShopSnapshot;
+  const products = useMemo(() => (Array.isArray(snapshot.products) ? snapshot.products : []), [snapshot.products]);
+  const transactions = useMemo(
+    () => (Array.isArray(snapshot.transactions) ? snapshot.transactions : []),
+    [snapshot.transactions]
+  );
 
-  useEffect(() => {
-    if (tab === 'fx' && Object.keys(fxRates).length === 0) {
-      fetch(`${apiBase}/fx?base=${encodeURIComponent(currency)}`)
-        .then((r) => r.json())
-        .then((d) => {
-          if (d?.ok && d.rates) {
-            setFxRates(d.rates);
-            setFxUpdated(d.updated || '');
-          }
-        })
-        .catch(() => setStatusMsg('Live FX feed unreachable right now.'));
-    }
-    if (tab === 'po' && authToken) {
-      fetch(`${apiBase}/po`, { headers: { Authorization: `Bearer ${authToken}` } })
-        .then((r) => r.json())
-        .then((d) => d?.ok && setOrders(d.orders || []))
-        .catch(() => {});
-    }
-    if (tab === 'audit' && authToken) {
-      fetch(`${apiBase}/audit`, { headers: { Authorization: `Bearer ${authToken}` } })
-        .then((r) => r.json())
-        .then((d) => d?.ok && setLogs(d.logs || []))
-        .catch(() => {});
-    }
-  }, [tab, apiBase, authToken, currency, fxRates]);
+  // 1. PROFIT-LEAK RADAR: silent margin & dead-stock leaks
+  const leakReport = useMemo(() => {
+    const lowMargin = products
+      .filter((p) => p.sellPrice > 0 && p.costPrice > 0)
+      .map((p) => {
+        const marginPct = ((p.sellPrice - p.costPrice) / p.sellPrice) * 100;
+        const idealPrice = p.costPrice / 0.72; // 28% healthy margin floor
+        return { ...p, marginPct, idealPrice, gapPerUnit: Math.max(0, idealPrice - p.sellPrice) };
+      })
+      .filter((p) => p.marginPct < 20)
+      .sort((a, b) => a.marginPct - b.marginPct);
 
-  const marginPerUnit = Math.max(0, Number(unitPrice) - Number(unitCost));
-  const marginPct = Number(unitPrice) > 0 ? (marginPerUnit / Number(unitPrice)) * 100 : 0;
-  const breakEvenUnits = marginPerUnit > 0 ? Math.ceil(Number(fixedCosts) / marginPerUnit) : 0;
-  const breakEvenRevenue = breakEvenUnits * Number(unitPrice);
-  const converted = (Number(fxAmount) || 0) * (fxRates[fxTarget] || 1);
+    const discountLeak = transactions.reduce((s, t) => s + Math.max(0, Number(t.discount || 0)), 0);
+    const lowStock = products.filter((p) => p.qty <= p.minAlert);
 
-  async function handleCreatePo(e: React.FormEvent) {
-    e.preventDefault();
+    return { lowMargin, discountLeak, lowStock };
+  }, [products, transactions]);
+
+  // 2. DAILY CASH CLOSING (Z-Report)
+  const todayStr = new Date().toISOString().slice(0, 10);
+  const zReport = useMemo(() => {
+    const todays = transactions.filter((t) => t.date === todayStr);
+    const cashIn = todays
+      .filter((t) => t.type === 'sale' || t.type === 'repay')
+      .reduce((s, t) => s + Number(t.amount || 0), 0);
+    const cashOut = todays
+      .filter((t) => t.type === 'expense')
+      .reduce((s, t) => s + Number(t.amount || 0), 0);
+    const expected = (Number(openingFloat) || 0) + cashIn - cashOut;
+    const actual = countedCash === '' ? null : Number(countedCash);
+    const variance = actual === null ? 0 : actual - expected;
+    return { cashIn, cashOut, expected, actual, variance, txCount: todays.length };
+  }, [transactions, todayStr, openingFloat, countedCash]);
+
+  // 3. SUPPLIER RESTOCK MESSAGE
+  const restockDraft = useMemo(() => {
+    const items = products
+      .filter((p) => p.qty <= p.minAlert)
+      .map((p) => {
+        const orderQty = Math.max(1, (p.minAlert * orderMultiplier) - p.qty);
+        return { name: p.name, sku: p.sku, orderQty, unitCost: p.costPrice, lineTotal: orderQty * p.costPrice };
+      });
+    const total = items.reduce((s, i) => s + i.lineTotal, 0);
+    const shop = snapshot.settings?.shopName || 'Our Store';
+    const text =
+      items.length === 0
+        ? ''
+        : `Hi ${supplierName || 'Supplier'},\n\nPlease prepare this restock order for ${shop}:\n` +
+          items.map((i) => `- ${i.name} (${i.sku}): ${i.orderQty} units`).join('\n') +
+          `\n\nEstimated total: ${currency} ${total.toFixed(2)}\nPlease confirm availability and delivery time.`;
+    return { items, total, text };
+  }, [products, supplierName, orderMultiplier, currency, snapshot.settings?.shopName]);
+
+  // 4. RUNWAY & DAILY TARGET
+  const runway = useMemo(() => {
+    const bank = Number(cashInBank) || 0;
+    const fixed = Math.max(1, Number(monthlyFixed) || 0);
+    const mPct = Math.max(1, Number(targetMargin) || 1) / 100;
+    const monthsRunway = bank / fixed;
+    const monthlySalesNeeded = fixed / mPct;
+    const dailySalesNeeded = monthlySalesNeeded / 30;
+    return { monthsRunway, monthlySalesNeeded, dailySalesNeeded };
+  }, [cashInBank, monthlyFixed, targetMargin]);
+
+  function flash(msg: string) {
+    setNotice(msg);
+    setTimeout(() => setNotice(''), 3000);
+  }
+
+  async function saveClosingAudit() {
     if (!authToken) {
-      setStatusMsg('Sign in to save Purchase Orders to the cloud.');
+      flash('Sign in to save closing reports.');
+      return;
+    }
+    const status = zReport.variance === 0 ? 'EXACT' : zReport.variance > 0 ? 'SURPLUS' : 'SHORTAGE';
+    const res = await fetch(`${apiBase}/audit`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${authToken}` },
+      body: JSON.stringify({
+        action: 'Z_REPORT_CLOSE',
+        entity: 'CASH_DRAWER',
+        detail: `${todayStr} · Expected ${currency} ${zReport.expected.toFixed(2)} vs Counted ${currency} ${(zReport.actual ?? 0).toFixed(2)} (${status} ${zReport.variance.toFixed(2)})`,
+      }),
+    });
+    if (res.ok) flash('Daily closing saved to cloud audit log.');
+    else flash('Could not save closing report.');
+  }
+
+  async function saveDraftPo() {
+    if (!authToken || restockDraft.items.length === 0) {
+      flash(authToken ? 'No low-stock items to order.' : 'Sign in to save Draft POs.');
       return;
     }
     const res = await fetch(`${apiBase}/po`, {
       method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${authToken}`,
-      },
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${authToken}` },
       body: JSON.stringify({
-        supplier: supplier || 'Global Supplier',
+        supplier: supplierName || 'Primary Supplier',
         currency,
-        items: [{ name: poItem || 'Stock Item', qty: Number(poQty) || 1, unitCost: Number(poCost) || 0 }],
+        items: restockDraft.items.map((i) => ({ name: i.name, qty: i.orderQty, unitCost: i.unitCost })),
       }),
     });
-    const data = await res.json();
-    if (data?.ok) {
-      setStatusMsg(`Draft ${data.id} saved & logged to audit trail.`);
-      setSupplier('');
-      setPoItem('');
-      const refreshed = await fetch(`${apiBase}/po`, { headers: { Authorization: `Bearer ${authToken}` } }).then((r) => r.json());
-      if (refreshed?.ok) setOrders(refreshed.orders || []);
-    } else {
-      setStatusMsg(data?.error || 'Could not create Purchase Order.');
-    }
+    const d = await res.json().catch(() => ({}));
+    if (d?.ok) flash(`Saved ${d.id} to cloud!`);
+    else flash('Could not save Draft PO.');
   }
 
-  async function handleEncryptedExport() {
+  async function handleVaultExport() {
     try {
       const enc = await encryptBackup(shopStateSnapshot, passphrase);
-      triggerFileDownload(`hisaablite-backup-${new Date().toISOString().slice(0, 10)}.hisaab.enc`, enc);
-      setStatusMsg('Encrypted AES-GCM backup downloaded.');
+      triggerFileDownload(`hisaablite-vault-${todayStr}.hisaab.enc`, enc);
+      flash('Encrypted backup downloaded.');
     } catch (err) {
-      setStatusMsg(err instanceof Error ? err.message : 'Encryption failed.');
+      flash(err instanceof Error ? err.message : 'Encryption error.');
     }
   }
 
-  async function handleEncryptedImport(file: File | null) {
+  async function handleVaultImport(file: File | null) {
     if (!file) return;
     try {
-      const text = await file.text();
-      const restored = await decryptBackup(text, passphrase);
+      const restored = await decryptBackup(await file.text(), passphrase);
       onRestoreSnapshot?.(restored);
-      setStatusMsg('Backup decrypted & restored cleanly.');
-    } catch (err) {
-      setStatusMsg(err instanceof Error ? err.message : 'Invalid passphrase or corrupted file.');
+      flash('Vault decrypted & restored.');
+    } catch {
+      flash('Wrong passphrase or invalid file.');
     }
   }
 
+  const tabs: Array<{ id: ToolTab; label: string; badge?: number }> = [
+    { id: 'leaks', label: 'Profit Leaks', badge: leakReport.lowMargin.length || undefined },
+    { id: 'closing', label: 'Daily Close' },
+    { id: 'restock', label: 'Auto Restock', badge: restockDraft.items.length || undefined },
+    { id: 'runway', label: 'Cash Runway' },
+  ];
+
   return (
-    <section className="glass-card rounded-2xl border border-white/10 p-5 text-white">
-      <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
+    <section className="glass-card rounded-3xl border border-slate-200/80 dark:border-white/10 p-6 sm:p-7 space-y-6">
+      {/* Calm Header */}
+      <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4">
         <div>
-          <h2 className="text-lg font-semibold">HisaabLite Pro v5.0 Power Suite</h2>
-          <p className="text-xs text-slate-400">Edge-cached tools, zero-knowledge vaults & 108 global commerce capabilities</p>
+          <h2 className="text-lg font-bold tracking-tight text-slate-900 dark:text-white">
+            Smart Business Tools
+          </h2>
+          <p className="text-sm text-slate-500 dark:text-slate-400 mt-0.5">
+            Four focused tools built to protect cash, stop silent losses, and save daily closing time.
+          </p>
         </div>
-        <div className="flex flex-wrap gap-1.5">
-          {(
-            [
-              ['fx', 'Live FX'],
-              ['breakeven', 'Break-Even'],
-              ['po', 'Draft POs'],
-              ['audit', 'Audit Log'],
-              ['backup', 'Vault Backup'],
-              ['catalog', '108 Features'],
-            ] as const
-          ).map(([id, label]) => (
-            <button
-              key={id}
-              onClick={() => {
-                setTab(id);
-                setStatusMsg('');
-              }}
-              className={`rounded-xl px-3 py-1.5 text-xs font-medium transition ${
-                tab === id ? 'bg-emerald-500 text-slate-950' : 'bg-white/5 text-slate-300 hover:bg-white/10'
-              }`}
-            >
-              {label}
-            </button>
-          ))}
-        </div>
+        <button
+          onClick={() => setVaultOpen((v) => !v)}
+          className="self-start sm:self-auto rounded-xl border border-slate-200 dark:border-white/15 px-3.5 py-2 text-xs font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-white/5 transition"
+        >
+          {vaultOpen ? 'Hide Vault Backup' : 'Encrypted Backup'}
+        </button>
       </div>
 
-      {statusMsg && (
-        <div className="mb-3 rounded-xl border border-emerald-500/30 bg-emerald-500/10 px-3 py-2 text-xs text-emerald-200">
-          {statusMsg}
-        </div>
-      )}
-
-      {tab === 'fx' && (
-        <div className="grid gap-3 md:grid-cols-3">
-          <input
-            type="number"
-            value={fxAmount}
-            onChange={(e) => setFxAmount(e.target.value)}
-            className="rounded-xl border border-white/10 bg-white/5 px-3 py-2 text-sm outline-none focus:border-emerald-400"
-            placeholder={`Amount (${currency})`}
-          />
-          <select
-            value={fxTarget}
-            onChange={(e) => setFxTarget(e.target.value)}
-            className="rounded-xl border border-white/10 bg-slate-900 px-3 py-2 text-sm outline-none focus:border-emerald-400"
+      {/* Simple Pill Tabs */}
+      <div className="flex flex-wrap gap-2">
+        {tabs.map((t) => (
+          <button
+            key={t.id}
+            onClick={() => setTab(t.id)}
+            className={`inline-flex items-center gap-2 rounded-xl px-4 py-2 text-sm font-semibold transition ${
+              tab === t.id
+                ? 'bg-emerald-500 text-slate-950 shadow-sm'
+                : 'bg-slate-100 dark:bg-white/5 text-slate-600 dark:text-slate-300 hover:bg-slate-200 dark:hover:bg-white/10'
+            }`}
           >
-            {['USD', 'EUR', 'GBP', 'AED', 'SAR', 'CAD', 'AUD', 'SGD', 'PKR', 'INR', 'JPY'].map((c) => (
-              <option key={c} value={c}>
-                {c}
-              </option>
-            ))}
-          </select>
-          <div className="rounded-xl border border-emerald-400/20 bg-emerald-500/10 px-4 py-2">
-            <div className="text-[10px] uppercase text-emerald-300">Converted</div>
-            <div className="text-lg font-bold">
-              {fxTarget} {converted.toLocaleString(undefined, { maximumFractionDigits: 2 })}
-            </div>
-          </div>
-          {fxUpdated && <p className="md:col-span-3 text-[11px] text-slate-400">Edge-cached rate updated: {fxUpdated}</p>}
+            {t.label}
+            {t.badge ? (
+              <span
+                className={`rounded-full px-1.5 py-0.5 text-[11px] font-bold tabular-nums ${
+                  tab === t.id ? 'bg-slate-950/15 text-slate-950' : 'bg-rose-500/15 text-rose-500'
+                }`}
+              >
+                {t.badge}
+              </span>
+            ) : null}
+          </button>
+        ))}
+      </div>
+
+      {notice && (
+        <div className="rounded-xl border border-emerald-500/30 bg-emerald-500/10 px-4 py-2.5 text-sm font-medium text-emerald-700 dark:text-emerald-200">
+          {notice}
         </div>
       )}
 
-      {tab === 'breakeven' && (
-        <div className="grid gap-3 md:grid-cols-3">
-          <label className="text-xs text-slate-400">
-            Monthly Fixed Costs ({currency})
-            <input
-              type="number"
-              value={fixedCosts}
-              onChange={(e) => setFixedCosts(e.target.value)}
-              className="mt-1 w-full rounded-xl border border-white/10 bg-white/5 px-3 py-2 text-sm text-white outline-none"
-            />
-          </label>
-          <label className="text-xs text-slate-400">
-            Unit Selling Price ({currency})
-            <input
-              type="number"
-              value={unitPrice}
-              onChange={(e) => setUnitPrice(e.target.value)}
-              className="mt-1 w-full rounded-xl border border-white/10 bg-white/5 px-3 py-2 text-sm text-white outline-none"
-            />
-          </label>
-          <label className="text-xs text-slate-400">
-            Unit Cost ({currency})
-            <input
-              type="number"
-              value={unitCost}
-              onChange={(e) => setUnitCost(e.target.value)}
-              className="mt-1 w-full rounded-xl border border-white/10 bg-white/5 px-3 py-2 text-sm text-white outline-none"
-            />
-          </label>
-          <div className="rounded-xl bg-white/5 p-3">
-            <div className="text-[10px] uppercase text-slate-400">Gross Margin</div>
-            <div className={`text-xl font-bold ${marginPct < 20 ? 'text-rose-400' : 'text-emerald-400'}`}>
-              {marginPct.toFixed(1)}%
-            </div>
-          </div>
-          <div className="rounded-xl bg-white/5 p-3">
-            <div className="text-[10px] uppercase text-slate-400">Break-Even Units</div>
-            <div className="text-xl font-bold">{breakEvenUnits.toLocaleString()}</div>
-          </div>
-          <div className="rounded-xl bg-white/5 p-3">
-            <div className="text-[10px] uppercase text-slate-400">Break-Even Revenue</div>
-            <div className="text-xl font-bold">
-              {currency} {breakEvenRevenue.toLocaleString()}
-            </div>
-          </div>
-        </div>
-      )}
-
-      {tab === 'po' && (
-        <div className="space-y-4">
-          <form onSubmit={handleCreatePo} className="grid gap-2 md:grid-cols-4">
-            <input
-              value={supplier}
-              onChange={(e) => setSupplier(e.target.value)}
-              placeholder="Supplier name"
-              className="rounded-xl border border-white/10 bg-white/5 px-3 py-2 text-sm outline-none"
-            />
-            <input
-              value={poItem}
-              onChange={(e) => setPoItem(e.target.value)}
-              placeholder="SKU / item"
-              className="rounded-xl border border-white/10 bg-white/5 px-3 py-2 text-sm outline-none"
-            />
-            <input
-              type="number"
-              value={poQty}
-              onChange={(e) => setPoQty(e.target.value)}
-              placeholder="Qty"
-              className="rounded-xl border border-white/10 bg-white/5 px-3 py-2 text-sm outline-none"
-            />
-            <button
-              type="submit"
-              className="rounded-xl bg-emerald-500 px-4 py-2 text-sm font-semibold text-slate-950 hover:bg-emerald-400"
-            >
-              Save Draft PO
-            </button>
-          </form>
-          <div className="space-y-2 max-h-56 overflow-y-auto">
-            {orders.length === 0 ? (
-              <p className="text-xs text-slate-400">No draft purchase orders yet.</p>
-            ) : (
-              orders.map((o) => (
-                <div key={o.id} className="flex items-center justify-between rounded-xl bg-white/5 px-3 py-2 text-xs">
-                  <div>
-                    <span className="font-semibold text-emerald-300">{o.id}</span> · {o.supplier}
-                  </div>
-                  <div className="text-slate-300">
-                    {o.currency} {Number(o.total_amount).toFixed(2)} · {o.status}
-                  </div>
-                </div>
-              ))
-            )}
-          </div>
-        </div>
-      )}
-
-      {tab === 'audit' && (
-        <div className="space-y-2 max-h-64 overflow-y-auto">
-          {logs.length === 0 ? (
-            <p className="text-xs text-slate-400">No audit events recorded yet.</p>
-          ) : (
-            logs.map((l) => (
-              <div key={l.id} className="rounded-xl bg-white/5 px-3 py-2 text-xs">
-                <span className="font-mono text-emerald-300">{l.action}</span> · {l.entity} — {l.detail}
-                <div className="text-[10px] text-slate-500 mt-0.5">{new Date(l.created_at).toLocaleString()}</div>
-              </div>
-            ))
-          )}
-        </div>
-      )}
-
-      {tab === 'backup' && (
-        <div className="space-y-3">
+      {/* Optional Vault Drawer */}
+      {vaultOpen && (
+        <div className="rounded-2xl border border-slate-200 dark:border-white/10 bg-slate-50 dark:bg-white/5 p-4 flex flex-col sm:flex-row gap-3">
           <input
             type="password"
             value={passphrase}
             onChange={(e) => setPassphrase(e.target.value)}
-            placeholder="Vault passphrase (min 6 chars, never sent to server)"
-            className="w-full rounded-xl border border-white/10 bg-white/5 px-3 py-2 text-sm outline-none focus:border-emerald-400"
+            placeholder="Secret passphrase (min 6 chars)"
+            className="flex-1 rounded-xl border border-slate-300 dark:border-white/15 bg-white dark:bg-slate-900 px-3.5 py-2 text-sm outline-none focus:border-emerald-500"
           />
-          <div className="flex flex-wrap gap-2">
-            <button
-              onClick={handleEncryptedExport}
-              className="rounded-xl bg-emerald-500 px-4 py-2 text-xs font-semibold text-slate-950 hover:bg-emerald-400"
-            >
-              Export Encrypted (.hisaab.enc)
-            </button>
-            <button
-              onClick={() => downloadGzipJson(`hisaablite-export-${Date.now()}.json.gz`, shopStateSnapshot)}
-              className="rounded-xl bg-white/10 px-4 py-2 text-xs font-medium hover:bg-white/20"
-            >
-              Export Gzip JSON
-            </button>
-            <label className="cursor-pointer rounded-xl bg-white/10 px-4 py-2 text-xs font-medium hover:bg-white/20">
-              Restore Encrypted File
-              <input
-                type="file"
-                accept=".enc,.json"
-                className="hidden"
-                onChange={(e) => handleEncryptedImport(e.target.files?.[0] || null)}
-              />
-            </label>
-          </div>
+          <button
+            onClick={handleVaultExport}
+            className="rounded-xl bg-emerald-500 px-4 py-2 text-sm font-semibold text-slate-950 hover:bg-emerald-400"
+          >
+            Download Encrypted File
+          </button>
+          <label className="cursor-pointer rounded-xl border border-slate-300 dark:border-white/15 px-4 py-2 text-sm font-semibold text-center hover:bg-slate-100 dark:hover:bg-white/10">
+            Restore File
+            <input type="file" accept=".enc,.json" className="hidden" onChange={(e) => handleVaultImport(e.target.files?.[0] || null)} />
+          </label>
         </div>
       )}
 
-      {tab === 'catalog' && (
-        <div className="space-y-3">
-          <input
-            value={featureQuery}
-            onChange={(e) => setFeatureQuery(e.target.value)}
-            placeholder="Search 108 global commerce OS capabilities..."
-            className="w-full rounded-xl border border-white/10 bg-white/5 px-3 py-2 text-sm outline-none focus:border-emerald-400"
-          />
-          <div className="grid gap-3 md:grid-cols-3 max-h-80 overflow-y-auto pr-1">
-            {FEATURE_CATEGORIES.map((cat) => {
-              const items = cat.items.filter((i) =>
-                featureQuery.trim() ? i.toLowerCase().includes(featureQuery.toLowerCase()) || cat.name.toLowerCase().includes(featureQuery.toLowerCase()) : true
-              );
-              if (items.length === 0) return null;
-              return (
-                <div key={cat.name} className="rounded-xl border border-white/10 bg-white/5 p-3">
-                  <div className="mb-2 text-xs font-semibold text-emerald-300">{cat.name}</div>
-                  <ul className="space-y-1 text-[11px] text-slate-300">
-                    {items.map((it) => (
-                      <li key={it}>• {it}</li>
-                    ))}
-                  </ul>
+      {/* 1. PROFIT-LEAK RADAR */}
+      {tab === 'leaks' && (
+        <div className="space-y-4">
+          <div className="grid gap-4 sm:grid-cols-3">
+            <div className="rounded-2xl bg-slate-100/80 dark:bg-white/5 p-5">
+              <div className="text-xs font-medium text-slate-500 dark:text-slate-400">Thin-Margin Products (&lt;20%)</div>
+              <div className="mt-2 text-3xl font-bold tabular-nums text-rose-500">{leakReport.lowMargin.length}</div>
+            </div>
+            <div className="rounded-2xl bg-slate-100/80 dark:bg-white/5 p-5">
+              <div className="text-xs font-medium text-slate-500 dark:text-slate-400">Total Discounts Given</div>
+              <div className="mt-2 text-3xl font-bold tabular-nums">
+                {currency} {leakReport.discountLeak.toLocaleString()}
+              </div>
+            </div>
+            <div className="rounded-2xl bg-slate-100/80 dark:bg-white/5 p-5">
+              <div className="text-xs font-medium text-slate-500 dark:text-slate-400">Stockout Risk Items</div>
+              <div className="mt-2 text-3xl font-bold tabular-nums text-amber-500">{leakReport.lowStock.length}</div>
+            </div>
+          </div>
+
+          {leakReport.lowMargin.length === 0 ? (
+            <p className="rounded-2xl bg-emerald-500/10 border border-emerald-500/20 p-4 text-sm text-emerald-700 dark:text-emerald-300">
+              No margin leaks detected right now. Add products with cost &amp; sell prices to monitor profitability automatically.
+            </p>
+          ) : (
+            <div className="space-y-2">
+              {leakReport.lowMargin.slice(0, 6).map((p) => (
+                <div
+                  key={p.id}
+                  className="flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-slate-200 dark:border-white/10 px-4 py-3 text-sm"
+                >
+                  <div>
+                    <div className="font-semibold">{p.name}</div>
+                    <div className="text-xs text-slate-500 font-mono">
+                      Cost {currency} {p.costPrice} → Sell {currency} {p.sellPrice} ({p.marginPct.toFixed(1)}% margin)
+                    </div>
+                  </div>
+                  <div className="rounded-xl bg-emerald-500/15 px-3 py-1.5 text-xs font-semibold text-emerald-600 dark:text-emerald-300 tabular-nums">
+                    Fix to {currency} {p.idealPrice.toFixed(2)} for 28% margin
+                  </div>
                 </div>
-              );
-            })}
+              ))}
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* 2. DAILY CASH CLOSING (Z-Report) */}
+      {tab === 'closing' && (
+        <div className="space-y-5">
+          <div className="grid gap-4 sm:grid-cols-2">
+            <label className="block text-sm font-medium text-slate-600 dark:text-slate-300">
+              Opening Cash in Drawer ({currency})
+              <input
+                type="number"
+                value={openingFloat}
+                onChange={(e) => setOpeningFloat(e.target.value)}
+                className="mt-1.5 w-full rounded-xl border border-slate-300 dark:border-white/15 bg-white dark:bg-slate-900 px-4 py-2.5 text-base font-semibold tabular-nums outline-none focus:border-emerald-500"
+              />
+            </label>
+            <label className="block text-sm font-medium text-slate-600 dark:text-slate-300">
+              Actual Cash Counted Tonight ({currency})
+              <input
+                type="number"
+                value={countedCash}
+                onChange={(e) => setCountedCash(e.target.value)}
+                placeholder="Count notes & enter total"
+                className="mt-1.5 w-full rounded-xl border border-slate-300 dark:border-white/15 bg-white dark:bg-slate-900 px-4 py-2.5 text-base font-semibold tabular-nums outline-none focus:border-emerald-500"
+              />
+            </label>
+          </div>
+
+          <div className="grid gap-4 sm:grid-cols-3">
+            <div className="rounded-2xl bg-slate-100/80 dark:bg-white/5 p-5">
+              <div className="text-xs text-slate-500">Expected in Drawer</div>
+              <div className="mt-1.5 text-2xl font-bold tabular-nums">
+                {currency} {zReport.expected.toFixed(2)}
+              </div>
+              <div className="mt-1 text-xs text-slate-500">{zReport.txCount} transaction(s) today</div>
+            </div>
+            <div className="rounded-2xl bg-slate-100/80 dark:bg-white/5 p-5">
+              <div className="text-xs text-slate-500">Today In / Out</div>
+              <div className="mt-1.5 text-sm font-semibold tabular-nums text-emerald-500">+{currency} {zReport.cashIn.toFixed(2)}</div>
+              <div className="text-sm font-semibold tabular-nums text-rose-500">-{currency} {zReport.cashOut.toFixed(2)}</div>
+            </div>
+            <div className="rounded-2xl bg-slate-100/80 dark:bg-white/5 p-5">
+              <div className="text-xs text-slate-500">Difference</div>
+              <div
+                className={`mt-1.5 text-2xl font-bold tabular-nums ${
+                  zReport.actual === null
+                    ? 'text-slate-400'
+                    : zReport.variance === 0
+                    ? 'text-emerald-500'
+                    : 'text-rose-500'
+                }`}
+              >
+                {zReport.actual === null
+                  ? '—'
+                  : zReport.variance === 0
+                  ? 'Exact Match'
+                  : `${zReport.variance > 0 ? '+' : ''}${currency} ${zReport.variance.toFixed(2)}`}
+              </div>
+            </div>
+          </div>
+
+          <button
+            onClick={saveClosingAudit}
+            disabled={zReport.actual === null}
+            className="rounded-xl bg-emerald-500 px-5 py-2.5 text-sm font-semibold text-slate-950 hover:bg-emerald-400 disabled:opacity-40 transition"
+          >
+            Save Today&apos;s Closing to Cloud
+          </button>
+        </div>
+      )}
+
+      {/* 3. AUTO RESTOCK MESSAGE BUILDER */}
+      {tab === 'restock' && (
+        <div className="space-y-4">
+          <div className="grid gap-4 sm:grid-cols-2">
+            <input
+              value={supplierName}
+              onChange={(e) => setSupplierName(e.target.value)}
+              placeholder="Supplier name (optional)"
+              className="rounded-xl border border-slate-300 dark:border-white/15 bg-white dark:bg-slate-900 px-4 py-2.5 text-sm outline-none focus:border-emerald-500"
+            />
+            <select
+              value={orderMultiplier}
+              onChange={(e) => setOrderMultiplier(Number(e.target.value))}
+              className="rounded-xl border border-slate-300 dark:border-white/15 bg-white dark:bg-slate-900 px-4 py-2.5 text-sm outline-none focus:border-emerald-500"
+            >
+              <option value={2}>Order target: 2× minimum alert</option>
+              <option value={3}>Order target: 3× minimum alert</option>
+              <option value={4}>Order target: 4× minimum alert</option>
+            </select>
+          </div>
+
+          {restockDraft.items.length === 0 ? (
+            <p className="rounded-2xl bg-emerald-500/10 border border-emerald-500/20 p-4 text-sm text-emerald-700 dark:text-emerald-300">
+              All products are above their low-stock threshold. Nothing to reorder right now.
+            </p>
+          ) : (
+            <>
+              <pre className="whitespace-pre-wrap rounded-2xl border border-slate-200 dark:border-white/10 bg-slate-50 dark:bg-slate-900/90 p-4 font-mono text-xs leading-relaxed text-slate-800 dark:text-slate-200">
+                {restockDraft.text}
+              </pre>
+              <div className="flex flex-wrap gap-3">
+                <button
+                  onClick={() => {
+                    navigator.clipboard?.writeText(restockDraft.text);
+                    flash('Order message copied!');
+                  }}
+                  className="rounded-xl bg-slate-900 dark:bg-white/10 px-4 py-2.5 text-sm font-semibold text-white hover:opacity-90"
+                >
+                  Copy Order Message
+                </button>
+                <button
+                  onClick={() => window.open(`https://wa.me/?text=${encodeURIComponent(restockDraft.text)}`, '_blank')}
+                  className="rounded-xl bg-green-600 px-4 py-2.5 text-sm font-semibold text-white hover:bg-green-500"
+                >
+                  Send via WhatsApp
+                </button>
+                <button
+                  onClick={saveDraftPo}
+                  className="rounded-xl bg-emerald-500 px-4 py-2.5 text-sm font-semibold text-slate-950 hover:bg-emerald-400"
+                >
+                  Save Draft PO to Cloud
+                </button>
+              </div>
+            </>
+          )}
+        </div>
+      )}
+
+      {/* 4. CASH RUNWAY & DAILY TARGET */}
+      {tab === 'runway' && (
+        <div className="space-y-5">
+          <div className="grid gap-4 sm:grid-cols-3">
+            <label className="block text-sm font-medium text-slate-600 dark:text-slate-300">
+              Cash on Hand ({currency})
+              <input
+                type="number"
+                value={cashInBank}
+                onChange={(e) => setCashInBank(e.target.value)}
+                className="mt-1.5 w-full rounded-xl border border-slate-300 dark:border-white/15 bg-white dark:bg-slate-900 px-4 py-2.5 text-base font-semibold tabular-nums outline-none"
+              />
+            </label>
+            <label className="block text-sm font-medium text-slate-600 dark:text-slate-300">
+              Monthly Fixed Costs ({currency})
+              <input
+                type="number"
+                value={monthlyFixed}
+                onChange={(e) => setMonthlyFixed(e.target.value)}
+                className="mt-1.5 w-full rounded-xl border border-slate-300 dark:border-white/15 bg-white dark:bg-slate-900 px-4 py-2.5 text-base font-semibold tabular-nums outline-none"
+              />
+            </label>
+            <label className="block text-sm font-medium text-slate-600 dark:text-slate-300">
+              Average Gross Margin (%)
+              <input
+                type="number"
+                value={targetMargin}
+                onChange={(e) => setTargetMargin(e.target.value)}
+                className="mt-1.5 w-full rounded-xl border border-slate-300 dark:border-white/15 bg-white dark:bg-slate-900 px-4 py-2.5 text-base font-semibold tabular-nums outline-none"
+              />
+            </label>
+          </div>
+
+          <div className="grid gap-4 sm:grid-cols-3">
+            <div className="rounded-2xl bg-slate-100/80 dark:bg-white/5 p-5">
+              <div className="text-xs text-slate-500">Survival Runway</div>
+              <div className="mt-1.5 text-3xl font-bold tabular-nums text-emerald-500">
+                {runway.monthsRunway.toFixed(1)} mo
+              </div>
+            </div>
+            <div className="rounded-2xl bg-slate-100/80 dark:bg-white/5 p-5">
+              <div className="text-xs text-slate-500">Daily Sales Needed</div>
+              <div className="mt-1.5 text-3xl font-bold tabular-nums">
+                {currency} {Math.round(runway.dailySalesNeeded).toLocaleString()}
+              </div>
+            </div>
+            <div className="rounded-2xl bg-slate-100/80 dark:bg-white/5 p-5">
+              <div className="text-xs text-slate-500">Monthly Break-Even</div>
+              <div className="mt-1.5 text-3xl font-bold tabular-nums">
+                {currency} {Math.round(runway.monthlySalesNeeded).toLocaleString()}
+              </div>
+            </div>
           </div>
         </div>
       )}
