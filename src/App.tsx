@@ -20,6 +20,7 @@ import {
   Package,
   Plus,
   Printer,
+  QrCode,
   Receipt,
   Search,
   Settings,
@@ -47,6 +48,10 @@ import {
 } from 'recharts';
 import AiAdvisorPanel from './components/AiAdvisorPanel.tsx';
 import AuthScreen, { type AuthUser } from './components/AuthScreen.tsx';
+import { BarcodeScannerModal } from './components/BarcodeScannerModal.tsx';
+import { CommandPalette, type CommandItem } from './components/CommandPalette.tsx';
+import { ProModules } from './components/ProModules.tsx';
+import { broadcastSync, subscribeSync } from './utils/offlineDb.ts';
 import type {
   ActiveTab,
   AppState,
@@ -111,7 +116,7 @@ export default function App() {
   const [theme, setTheme] = useState<Theme>('dark');
   const [toast, setToast] = useState<string | null>(null);
   const [cmdOpen, setCmdOpen] = useState(false);
-  const [cmdQuery, setCmdQuery] = useState('');
+  const [scannerOpen, setScannerOpen] = useState(false);
   const [aiOpen, setAiOpen] = useState(false);
 
   // Uncommon Simulator State
@@ -223,9 +228,15 @@ export default function App() {
         pullCloudState(authToken);
       }
     };
+    const unsub = subscribeSync((msg) => {
+      if (msg.type === 'STATE_UPDATED' && authToken && hydratedRef.current) {
+        pullCloudState(authToken);
+      }
+    });
     window.addEventListener('storage', onStorage);
     document.addEventListener('visibilitychange', onVisibility);
     return () => {
+      unsub();
       window.removeEventListener('storage', onStorage);
       document.removeEventListener('visibilitychange', onVisibility);
     };
@@ -243,6 +254,7 @@ export default function App() {
           body: JSON.stringify(state),
         });
         setSyncStatus(res.ok ? 'synced' : 'offline');
+        if (res.ok) broadcastSync('STATE_UPDATED');
       } catch {
         setSyncStatus('offline');
       }
@@ -260,6 +272,7 @@ export default function App() {
         setActiveReceipt(null);
         setRepayModal(null);
         setAiOpen(false);
+        setScannerOpen(false);
       }
     };
     window.addEventListener('keydown', onKey);
@@ -387,6 +400,24 @@ export default function App() {
       prev.map((i) => (i.product.id === productId ? { ...i, qty: Math.min(i.product.qty, i.qty + delta) } : i)).filter((i) => i.qty > 0)
     );
   }
+  function handleBarcodeDetected(code: string) {
+    const clean = code.trim().toLowerCase();
+    const match = state.products.find(
+      (pr) => pr.sku.trim().toLowerCase() === clean || pr.sku.replace(/^0+/, '').toLowerCase() === clean.replace(/^0+/, '')
+    );
+    if (match) {
+      addToCart(match);
+      notify(`Scanned: ${match.name}`);
+      setTab('pos');
+    } else {
+      setNewProduct((prev) => ({ ...prev, sku: code }));
+      setShowAddProduct(true);
+      setScannerOpen(false);
+      setTab('inventory');
+      notify(`New barcode ${code} — add product details`);
+    }
+  }
+
   function handleCheckout() {
     if (cart.length === 0) return;
     if (posMethod === 'udhaar' && !posCustomerId) { notify('Select a customer for credit billing'); return; }
@@ -529,14 +560,18 @@ export default function App() {
   const filteredProducts = state.products.filter((p) => (invCat === 'All' || p.category === invCat) && (p.name.toLowerCase().includes(invSearch.toLowerCase()) || p.sku.toLowerCase().includes(invSearch.toLowerCase())));
   const filteredLedger = state.transactions.filter((tx) => (expTypeFilter === 'all' || tx.type === expTypeFilter) && (tx.customerName.toLowerCase().includes(expSearch.toLowerCase()) || tx.note.toLowerCase().includes(expSearch.toLowerCase())));
 
-  const cmdMatches = (() => {
-    const q = cmdQuery.toLowerCase();
-    const base = [{ label: 'Open HisaabAI (Text + Live Web + Voice)', sub: 'AI Advisor', action: () => setAiOpen(true) }];
-    const pages = navItems.filter((n) => n.label.toLowerCase().includes(q)).map((n) => ({ label: `Go to ${n.label}`, sub: 'Navigation', action: () => setTab(n.id) }));
-    const custs = state.customers.filter((c) => c.name.toLowerCase().includes(q)).slice(0, 4).map((c) => ({ label: c.name, sub: 'Credit Ledger', action: () => { setUdhaarSearch(c.name); setTab('udhaar'); } }));
-    const prods = state.products.filter((p) => p.name.toLowerCase().includes(q)).slice(0, 4).map((p) => ({ label: p.name, sub: `${p.sku} · ${formatMoney(p.sellPrice, cur)}`, action: () => { setPosSearch(p.name); setTab('pos'); } }));
-    return [...base, ...pages, ...custs, ...prods].slice(0, 10);
-  })();
+  const commandItems: CommandItem[] = [
+    { id: 'ai', title: 'Open HisaabAI Advisor', subtitle: 'Text streaming, live web research & voice', group: 'AI', shortcut: 'AI', action: () => setAiOpen(true) },
+    { id: 'scan', title: 'Scan Barcode / QR (/scan)', subtitle: 'Native camera POS scanner with duplicate shield', group: 'POS', shortcut: 'SCAN', action: () => setScannerOpen(true) },
+    { id: 'new-inv', title: 'New POS Invoice (/pos)', subtitle: 'Open checkout & active cart', group: 'POS', action: () => setTab('pos') },
+    { id: 'margin-audit', title: 'Margin & Break-Even (/margin-audit)', subtitle: 'Inspect gross margin & pricing simulator', group: 'Finance', action: () => setTab('dashboard') },
+    { id: 'inventory-check', title: 'Inventory & Low Stock (/inventory-check)', subtitle: `${kpis.lowStockCount} low stock alert(s)`, group: 'Stock', action: () => setTab('inventory') },
+    { id: 'retention-check', title: 'Credit Ledger & Trust Score (/retention-check)', subtitle: `${kpis.overdueCount} overdue account(s)`, group: 'CRM', action: () => setTab('udhaar') },
+    { id: 'fx', title: 'Live FX, Draft POs & Vault (/fx)', subtitle: 'Scroll to v5.0 Power Suite', group: 'v5.0', action: () => { setTab('dashboard'); setTimeout(() => document.getElementById('v5-power-suite')?.scrollIntoView({ behavior: 'smooth' }), 80); } },
+    ...navItems.map((n) => ({ id: `nav-${n.id}`, title: `Go to ${n.label}`, subtitle: 'Workspace navigation', group: 'Navigate', action: () => setTab(n.id) })),
+    ...state.customers.slice(0, 5).map((c) => ({ id: `cust-${c.id}`, title: c.name, subtitle: 'Client credit account', group: 'Clients', action: () => { setUdhaarSearch(c.name); setTab('udhaar'); } })),
+    ...state.products.slice(0, 5).map((pr) => ({ id: `prod-${pr.id}`, title: pr.name, subtitle: `${pr.sku} · ${formatMoney(pr.sellPrice, cur)}`, group: 'SKUs', action: () => { setPosSearch(pr.name); setTab('pos'); } })),
+  ];
 
   return (
     <div className="min-h-screen flex bg-slate-50 dark:bg-slate-950 app-mesh text-slate-900 dark:text-slate-100">
@@ -749,6 +784,25 @@ export default function App() {
                   )}
                 </div>
               </div>
+
+              {/* v5.0 Power Suite */}
+              <div id="v5-power-suite" className="animate-fade-up">
+                <ProModules
+                  apiBase={cleanBase}
+                  authToken={authToken}
+                  currency={cur}
+                  shopStateSnapshot={state}
+                  onRestoreSnapshot={(restored) => {
+                    const parsed = restored as AppState;
+                    if (parsed && Array.isArray(parsed.products) && Array.isArray(parsed.customers) && Array.isArray(parsed.transactions)) {
+                      setState(parsed);
+                      notify('Encrypted vault restored & synced!');
+                    } else {
+                      notify('Backup file did not match workspace schema.');
+                    }
+                  }}
+                />
+              </div>
             </>
           )}
 
@@ -759,6 +813,7 @@ export default function App() {
                 <div className="flex flex-wrap gap-2">
                   <input value={posSearch} onChange={(e) => setPosSearch(e.target.value)} placeholder="Search SKU or product…" className="flex-1 min-w-[200px] px-3.5 py-2.5 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-sm" />
                   <select value={posCat} onChange={(e) => setPosCat(e.target.value)} className="px-3 py-2.5 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-sm">{categories.map((c) => <option key={c}>{c}</option>)}</select>
+                  <button onClick={() => setScannerOpen(true)} className="inline-flex items-center gap-1.5 px-3.5 py-2.5 rounded-xl bg-emerald-500 text-slate-950 text-xs font-extrabold hover:bg-emerald-400 transition"><QrCode className="w-4 h-4" /> Scan</button>
                 </div>
                 {posProducts.length === 0 ? (
                   <div className="glass-card border border-slate-200 dark:border-slate-800 rounded-2xl p-10 text-center text-sm text-slate-500">No products yet. Add your first item in <strong>Inventory</strong>.</div>
@@ -1042,26 +1097,9 @@ export default function App() {
         })}
       </nav>
 
-      {/* Command Palette */}
-      {cmdOpen && (
-        <div className="fixed inset-0 z-50 bg-slate-950/60 backdrop-blur-sm flex items-start justify-center pt-20 p-4" onClick={() => setCmdOpen(false)}>
-          <div className="w-full max-w-lg animate-pop-in bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 shadow-2xl overflow-hidden" onClick={(e) => e.stopPropagation()}>
-            <div className="flex items-center gap-2 px-4 py-3 border-b border-slate-200 dark:border-slate-800">
-              <Search className="w-4 h-4 text-slate-400" />
-              <input autoFocus value={cmdQuery} onChange={(e) => setCmdQuery(e.target.value)} placeholder="Jump anywhere or launch HisaabAI…" className="flex-1 bg-transparent outline-none text-sm" />
-              <button onClick={() => setCmdOpen(false)}><X className="w-4 h-4 text-slate-400" /></button>
-            </div>
-            <div className="max-h-72 overflow-y-auto p-2 space-y-1">
-              {cmdMatches.map((m, idx) => (
-                <button key={`${m.label}-${idx}`} onClick={() => { m.action(); setCmdOpen(false); setCmdQuery(''); }} className="w-full text-left px-3 py-2.5 rounded-xl hover:bg-slate-100 dark:hover:bg-slate-800 flex items-center justify-between">
-                  <span className="text-sm font-semibold">{m.label}</span>
-                  <span className="text-[11px] text-slate-400">{m.sub}</span>
-                </button>
-              ))}
-            </div>
-          </div>
-        </div>
-      )}
+      <CommandPalette open={cmdOpen} onClose={() => setCmdOpen(false)} commands={commandItems} />
+
+      <BarcodeScannerModal open={scannerOpen} onClose={() => setScannerOpen(false)} onDetected={handleBarcodeDetected} />
 
       {/* Repayment Modal */}
       {repayModal && (
